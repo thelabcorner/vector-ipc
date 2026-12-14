@@ -1,0 +1,70 @@
+name: JavaScript SDK
+
+on:
+  push:
+    paths: ['js/**', 'cmake/**', 'CMakeLists.txt', 'src/**', 'include/**', '.github/workflows/js-sdk.yml']
+  pull_request:
+    paths: ['js/**', 'cmake/**', 'CMakeLists.txt', 'src/**', 'include/**', '.github/workflows/js-sdk.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  runtime:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        node: ['20', '22', '24']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: js/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+      - name: Build native shared ABI
+        run: |
+          cmake -S . -B build -DVIPC_BUILD_SHARED=ON -DVIPC_BUILD_EXTERNALOBJECT=OFF -DVIPC_BUILD_TESTS=OFF -DVIPC_BUILD_BENCHMARKS=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release --parallel 4
+          cmake --install build --config Release --prefix build/install
+      - name: Select Windows DLL
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"VECTORIPC_LIBRARY=$((Resolve-Path build/install/bin/vectoripc_abi1.dll).Path)" >> $env:GITHUB_ENV'
+      - name: Select Linux shared library
+        if: runner.os == 'Linux'
+        shell: bash
+        run: echo "VECTORIPC_LIBRARY=$(realpath build/install/lib/libvectoripc_abi1.so)" >> "$GITHUB_ENV"
+      - name: Build Node-API addon
+        working-directory: js
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+      - name: Node.js native tests
+        working-directory: js
+        run: |
+          npm test
+          npm run test:types
+      - name: Bun FFI and Node-API tests
+        working-directory: js
+        run: |
+          bun test tests/bun.test.mjs
+          bun tests/bun-addon.mjs
+      - name: Cross-process Node and Bun interop
+        if: runner.os == 'Windows'
+        working-directory: js
+        run: node tests/interop_bun.mjs
+      - name: Electron main process
+        if: runner.os == 'Windows' && matrix.node == '24'
+        working-directory: js
+        shell: pwsh
+        run: |
+          Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
+          npm exec --yes --package=electron@45.3.4 -- electron tests/electron.cjs

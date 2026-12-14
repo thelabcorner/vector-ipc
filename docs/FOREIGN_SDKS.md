@@ -9,6 +9,8 @@ are ownership and ergonomics layers, not alternate transports.
 | Rust | Native desktop applications and services | Digest-pinned C sources built by Cargo |
 | Python 3.10+ | Automation, scientific tooling, test harnesses | Explicitly loaded C ABI 1 shared library |
 | .NET 8+ | Windows services, desktop apps, COM and managed plug-ins | Explicitly loaded C ABI 1 shared library |
+| Node.js / Electron / Bun | Desktop apps and asynchronous JavaScript services | Node-API v8 addon built from canonical native C |
+| Bun FFI | Lightweight synchronous native integration | Explicitly loaded C ABI 1 shared library |
 | ExtendScript | Adobe scripting hosts | Existing ExternalObject adapter |
 
 The shared ABI is opt-in and separate from the static library and ExternalObject.
@@ -57,9 +59,8 @@ these SDKs are repinned.
 
 ## Next surfaces
 
-Node/Electron is the next priority: a Node-API addon over the native C ABI,
-with bounded worker execution and explicit shutdown/cancellation. Bun may use
-a compatible addon after runtime verification. Go/cgo is relevant for native
+Node/Electron and Bun are now source previews; see [the JS SDK](../js/README.md)
+for the async Node-API and synchronous Bun FFI contracts. Go/cgo is relevant for native
 services, but lower priority until a consumer requires it. JVM/JNI or Panama
 should follow demonstrated consumer demand. No new language-specific wire
 protocol or platform ABI is warranted.

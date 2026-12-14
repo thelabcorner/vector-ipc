@@ -1,0 +1,25 @@
+# VectorIPC
+
+> Bounded local IPC library for native applications, services and scripting hosts. One native C ABI, one binary wire protocol, multiple language SDKs.
+
+## Start here
+
+- [Agent integration guide](docs/AGENT_INTEGRATION.md): SDK selection, exact APIs, concurrency, lifecycle, errors, security, integration recipes and verification.
+- [Repository agent instructions](AGENTS.md): invariants and maintainer workflow.
+- [Foreign SDK architecture](docs/FOREIGN_SDKS.md): shared ABI and runtime/platform support.
+- [Native API](docs/NATIVE.md): C/C++ ownership and transport behavior.
+- [Wire protocol](docs/PROTOCOL.md): VIPC/1.0 canonical frame contract.
+- [JavaScript / TypeScript SDK](js/README.md): Node.js, Electron, Bun Node-API and Bun FFI.
+- [TypeScript declarations](js/index.d.ts): asynchronous public API.
+- [Bun FFI declarations](js/bun.d.ts): synchronous public API.
+- [Rust SDK](rust/README.md): safe ownership-based binding.
+- [Python SDK](python/README.md): ctypes binding.
+- [.NET SDK](dotnet/README.md): managed P/Invoke binding.
+- [Canonical C header](include/vectoripc/vipc.h): source of truth for native status, phase and transport APIs.
+- [Canonical protocol header](include/vectoripc/vipc_protocol.h): ABI descriptor, wire constants and codec.
+
+## Critical constraints
+
+Native implementation: v0.1.3 in this source-preview branch. C ABI 1, wire VIPC/1.0. Windows named pipes are implemented; non-Windows is an unsupported transport stub. The JavaScript SDK is source-only, not a published npm package. Verify the checked-out revision and release assets before integrating. Do not equate source availability with release qualification.
+
+One reader-side operation (wait or receive) and one writer per channel; single acceptor per listener. Finite deadlines. Readiness timeout is safe; framed receive timeout poisons the channel. Do not close/destroy native handles while operations are active. Payloads are opaque, max 16 MiB, application-defined operation IDs start at 0x100. JS correlation IDs are bigint. Same-user/session transport is not application authentication.

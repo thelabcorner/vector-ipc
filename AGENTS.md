@@ -2,6 +2,28 @@
 
 VectorIPC is foundational infrastructure. Keep the core smaller than its consumers.
 
+## Consumer integration and SDK discovery
+
+Before integrating VectorIPC into another product, ingest
+[docs/AGENT_INTEGRATION.md](docs/AGENT_INTEGRATION.md). It contains exact
+SDK surfaces, build commands, lifecycle/error decisions, application
+multiplexing guidance, security boundaries and a consumer acceptance checklist.
+Use [llms.txt](llms.txt) as the concise documentation index.
+
+Select Node-API for asynchronous Node.js, Electron and Bun consumers;
+direct Bun FFI is synchronous and requires an explicitly owned worker for
+blocking operations. Inspect js/index.d.ts and js/bun.d.ts before using
+either API. Do not invent an npm/PyPI/NuGet release or import a similarly
+named third-party library. Pin a verified source revision and native artifact.
+Non-Windows builds currently expose an unsupported transport stub.
+
+When adding a new binding, preserve the canonical C ABI and wire contract,
+use bounded buffers and deadlines, preserve native status/phase/platform
+codes, distinguish application errors, and prove lifetime safety.
+Require independent-process binary interoperability and runtime-specific
+tests before declaring a consumer integrated. Update the integration guide,
+SDK README and declarations when public behavior changes.
+
 ## Required evidence
 
 Before changing an Adobe-facing adapter, read the repository-root skills that
