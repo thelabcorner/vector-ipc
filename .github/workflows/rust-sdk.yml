@@ -1,0 +1,50 @@
+name: Rust SDK
+
+on:
+  push:
+    paths:
+      - 'rust/**'
+      - '.gitattributes'
+      - '.github/workflows/rust-sdk.yml'
+  pull_request:
+    paths:
+      - 'rust/**'
+      - '.gitattributes'
+      - '.github/workflows/rust-sdk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: ${{ matrix.os }} / Rust ${{ matrix.toolchain }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            toolchain: stable
+          - os: ubuntu-latest
+            toolchain: stable
+          - os: windows-latest
+            toolchain: '1.77.0'
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: rustup toolchain install ${{ matrix.toolchain }} --profile minimal --component rustfmt --component clippy
+      - name: Verify formatting
+        if: matrix.toolchain == 'stable'
+        run: cargo +${{ matrix.toolchain }} fmt --all -- --check
+      - name: Test workspace
+        run: cargo +${{ matrix.toolchain }} test --workspace --locked --all-targets
+      - name: Test documentation
+        run: cargo +${{ matrix.toolchain }} test --workspace --locked --doc
+      - name: Clippy
+        if: matrix.toolchain == 'stable'
+        run: cargo +${{ matrix.toolchain }} clippy --workspace --locked --all-targets -- -D warnings
