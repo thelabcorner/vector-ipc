@@ -306,3 +306,29 @@ the system timer tick, that is a new, explicitly tested primitive with its own
 budget — not a change to the meaning of the existing one. Re-run
 `npm run bench:idle` (5 × 60 s) before and after any such change; the acceptance
 envelope is the published idle-CPU bound, not the nominal constant.
+
+## D24 — Event-driven readiness (unreleased 0.1.4 candidate)
+
+**Decision:** supersede D23's polling implementation for this candidate only.
+Readiness remains logically non-destructive: the existing reader-side slot
+owns a one-byte overlapped read, and the next framed receive drains the private
+prefetch byte exactly once. Zero-timeout calls only check existing readiness.
+
+**Deadline:** wait on the overlapped event, cancel the specific request on
+expiry and settle for up to VIPC_CANCEL_SETTLE_MS plus OS scheduling before
+reusing storage. A late successful byte is preserved. Definitive native
+completion or cancellation errors are not reusable timeouts; unsettled
+cancellation poisons the object and quarantines kernel-owned storage.
+Expired framed I/O is terminal regardless of late delivery. Accept resets on
+recoverable timeout; reset failure takes precedence over prior errors.
+
+**Version rationale:** bug fixes and an internal implementation change with
+existing status values, ABI 1, wire VIPC/1.0 and same-minor package compatibility.
+The broader reachability of terminal errors is explicitly documented; callers
+must not assume only TIMEOUT or PEER_CLOSED. No product-specific contract or
+transport-default change is implied.
+
+**Evidence:** see READINESS_WAVE7_COMPLETE_NATIVE_CANCELLATION_20261213.md and
+READINESS_EVENT_CONTRACT_DRAFT.md for exact source and workload provenance.
+Native evidence does not establish Task application-level adoption. This
+decision is candidate-only until canonical promotion and independent acceptance.

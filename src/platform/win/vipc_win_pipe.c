@@ -16,7 +16,6 @@
 #endif
 #define VIPC_CONNECT_POLL_MS 25u
 #define VIPC_CONNECT_SLEEP_MS 2u
-#define VIPC_READABLE_POLL_MS 2u
 #define VIPC_DRAIN_CHUNK 4096u
 
 struct vipc_channel {
@@ -30,6 +29,10 @@ struct vipc_channel {
     volatile LONG read_pending;
     volatile LONG write_pending;
     volatile LONG poisoned;
+    /* A completed overlapped 1-byte read used only as a non-destructive
+     * readiness signal. read_busy serializes this slot with receive(). */
+    uint8_t prefetched_byte;
+    int prefetched_valid;
     int server_side;
     uint32_t peer_pid;
     uint32_t peer_session_id;
@@ -590,6 +593,7 @@ static vipc_status finish_pending_io(
     DWORD wait_result;
     DWORD wait_ms = remaining_timeout(deadline);
     DWORD winerr;
+    DWORD cancel_error = ERROR_SUCCESS;
 
     wait_result = WaitForSingleObject(overlapped->hEvent, wait_ms);
     if (wait_result == WAIT_OBJECT_0) {
@@ -618,7 +622,10 @@ static vipc_status finish_pending_io(
     if (!CancelIoEx(channel->pipe, overlapped)) {
         winerr = GetLastError();
         if (winerr != ERROR_NOT_FOUND) {
-            (void)InterlockedExchange(&channel->poisoned, 1);
+            /* A failed CancelIoEx is not a benign timeout. Save it until
+             * kernel settlement: OVERLAPPED and payload buffer must remain
+             * alive through GetOverlappedResult even on this failure. */
+            cancel_error = winerr;
         }
     }
 
@@ -627,14 +634,32 @@ static vipc_status finish_pending_io(
         (DWORD)VIPC_CANCEL_SETTLE_MS);
     if (wait_result == WAIT_OBJECT_0) {
         DWORD ignored = 0;
-        (void)GetOverlappedResult(channel->pipe, overlapped, &ignored, FALSE);
+        BOOL completed = GetOverlappedResult(
+            channel->pipe, overlapped, &ignored, FALSE);
+        DWORD completion_error = completed ? ERROR_SUCCESS : GetLastError();
         (void)InterlockedExchange(pending, 0);
+        /* A framed receive/send timed out after ambiguous I/O delivery.
+         * Always poison this channel regardless of the final classification;
+         * never replay a partially delivered operation. */
         poison_channel(channel);
+        if (cancel_error != ERROR_SUCCESS) {
+            return set_error(
+                error, VIPC_ERR_IO, VIPC_PHASE_CANCEL, cancel_error);
+        }
+        if (completed && ignored == 0u) {
+            /* Match io_exact's normal zero-byte semantics: an empty read
+             * is peer closure; an empty write is a write fault. */
+            int is_write = phase == VIPC_PHASE_WRITE_HEADER
+                || phase == VIPC_PHASE_WRITE_PAYLOAD;
+            return set_error(error,
+                is_write ? VIPC_ERR_IO : VIPC_ERR_PEER_CLOSED,
+                phase, is_write ? ERROR_WRITE_FAULT : ERROR_BROKEN_PIPE);
+        }
+        if (!completed && completion_error != ERROR_OPERATION_ABORTED) {
+            return map_io_error(completion_error, phase, error);
+        }
         return set_error(
-            error,
-            VIPC_ERR_TIMEOUT,
-            phase,
-            ERROR_SEM_TIMEOUT);
+            error, VIPC_ERR_TIMEOUT, phase, ERROR_SEM_TIMEOUT);
     }
 
     /*
@@ -720,6 +745,15 @@ static vipc_status io_exact(
     vipc_error *error) {
     uint8_t *bytes = (uint8_t *)buffer;
     uint32_t offset = 0;
+
+    /* wait_readable may have consumed one byte into the channel-owned
+     * prefetch slot while waiting on the native overlapped completion event.
+     * Return it here exactly once before reading the rest of this frame. */
+    if (is_read && length != 0u && channel->prefetched_valid) {
+        bytes[0] = channel->prefetched_byte;
+        channel->prefetched_valid = 0;
+        offset = 1u;
+    }
 
     while (offset < length) {
         DWORD completed = 0;
@@ -938,25 +972,49 @@ vipc_status vipc_server_accept(
                 (void)InterlockedExchange(&server->accept_pending, 0);
                 connected = TRUE;
             } else if (wait_result == WAIT_TIMEOUT) {
-                (void)CancelIoEx(
-                    server->listen_pipe,
-                    &server->accept_overlapped);
+                DWORD cancel_error = ERROR_SUCCESS;
+                if (!CancelIoEx(
+                        server->listen_pipe,
+                        &server->accept_overlapped)) {
+                    DWORD cancel_winerr = GetLastError();
+                    if (cancel_winerr != ERROR_NOT_FOUND) {
+                        /* A failed native cancellation is not an ordinary
+                         * accept timeout. Preserve the original code until
+                         * the kernel relinquishes the OVERLAPPED buffer. */
+                        cancel_error = cancel_winerr;
+                    }
+                }
                 wait_result = WaitForSingleObject(
                     server->accept_event,
                     (DWORD)VIPC_CANCEL_SETTLE_MS);
                 if (wait_result == WAIT_OBJECT_0) {
                     DWORD ignored = 0;
-                    (void)GetOverlappedResult(
+                    BOOL settled = GetOverlappedResult(
                         server->listen_pipe,
                         &server->accept_overlapped,
                         &ignored,
                         FALSE);
+                    DWORD settle_error = settled
+                        ? ERROR_SUCCESS : GetLastError();
                     (void)InterlockedExchange(&server->accept_pending, 0);
+                    /* Even if the accept completed at the timeout edge,
+                     * reset the listener rather than returning an already
+                     * expired connection as a successful new channel. */
                     status = reset_listener_instance(server, error);
                     (void)InterlockedExchange(&server->accept_busy, 0);
                     if (status != VIPC_OK) {
                         (void)InterlockedExchange(&server->poisoned, 1);
                         return status;
+                    }
+                    if (cancel_error != ERROR_SUCCESS) {
+                        (void)InterlockedExchange(&server->poisoned, 1);
+                        return set_error(
+                            error, VIPC_ERR_IO, VIPC_PHASE_CANCEL,
+                            cancel_error);
+                    }
+                    if (!settled && settle_error != ERROR_OPERATION_ABORTED) {
+                        return map_io_error(
+                            settle_error, VIPC_PHASE_ACCEPT, error);
                     }
                     return set_error(
                         error,
@@ -1179,6 +1237,123 @@ uint32_t vipc_channel_peer_session_id(const vipc_channel *channel) {
     return channel ? channel->peer_session_id : 0u;
 }
 
+
+/*
+ * Event-driven, logically non-destructive readability wait.
+ *
+ * Windows has no waitable "pipe has bytes" event. A real 1-byte overlapped
+ * ReadFile gives us a kernel event instead of Sleep(2) / ~15.6ms ticks. Keep
+ * that byte in the stable channel-owned prefetch slot until receive() drains
+ * it; the caller observes the same byte stream and can safely retry after a
+ * timeout. read_busy prevents any concurrent receive while the event is live.
+ */
+static vipc_status wait_overlapped_first_byte(
+    vipc_channel *channel,
+    HANDLE pipe,
+    DWORD remaining,
+    vipc_error *error) {
+    OVERLAPPED *overlapped = &channel->read_overlapped;
+    DWORD done = 0u;
+    DWORD wait_result;
+    DWORD wait_error;
+    DWORD io_error;
+    DWORD cancel_error = ERROR_SUCCESS;
+    BOOL ok;
+    int did_timeout;
+
+    ZeroMemory(overlapped, sizeof(*overlapped));
+    overlapped->hEvent = channel->read_event;
+    (void)ResetEvent(channel->read_event);
+    (void)InterlockedExchange(&channel->read_pending, 0);
+    ok = ReadFile(
+        pipe, &channel->prefetched_byte, 1u, &done, overlapped);
+    if (ok) {
+        if (done != 1u) {
+            return map_io_error(
+                ERROR_BROKEN_PIPE, VIPC_PHASE_WAIT_READABLE, error);
+        }
+        channel->prefetched_valid = 1;
+        return VIPC_OK;
+    }
+    io_error = GetLastError();
+    if (io_error != ERROR_IO_PENDING) {
+        return map_io_error(io_error, VIPC_PHASE_WAIT_READABLE, error);
+    }
+    (void)InterlockedExchange(&channel->read_pending, 1);
+    wait_result = WaitForSingleObject(channel->read_event, remaining);
+    if (wait_result == WAIT_OBJECT_0) {
+        ok = GetOverlappedResult(pipe, overlapped, &done, FALSE);
+        io_error = ok ? ERROR_SUCCESS : GetLastError();
+        (void)InterlockedExchange(&channel->read_pending, 0);
+        if (!ok) {
+            return map_io_error(io_error, VIPC_PHASE_WAIT_READABLE, error);
+        }
+        if (done != 1u) {
+            return map_io_error(
+                ERROR_BROKEN_PIPE, VIPC_PHASE_WAIT_READABLE, error);
+        }
+        channel->prefetched_valid = 1;
+        return VIPC_OK;
+    }
+
+    did_timeout = (wait_result == WAIT_TIMEOUT);
+    wait_error = did_timeout ? ERROR_SEM_TIMEOUT : GetLastError();
+    /*
+     * A timeout must not poison a byte stream. Cancel just this overlapped
+     * read, then settle it (same 25ms native rule as receive/send). If a
+     * simultaneous completion delivered a byte, preserve it for the next
+     * readiness/receive attempt — never discard or replay it.
+     */
+    if (!CancelIoEx(pipe, overlapped)) {
+        io_error = GetLastError();
+        if (io_error != ERROR_NOT_FOUND) {
+            /* A cancellation failure other than an already-completed read
+             * is NOT a benign readiness timeout. Still settle the event
+             * before returning a fatal cancellation error: the kernel owns
+             * both OVERLAPPED and the prefetch destination until then. */
+            cancel_error = io_error;
+        }
+    }
+    wait_result = WaitForSingleObject(
+        channel->read_event, (DWORD)VIPC_CANCEL_SETTLE_MS);
+    if (wait_result != WAIT_OBJECT_0) {
+        /* Kernel still owns the OVERLAPPED and its destination buffer.
+         * Leave read_pending set so destruction quarantines the channel
+         * rather than freeing an in-flight kernel-owned address. */
+        (void)InterlockedExchange(&channel->poisoned, 1);
+        abort_channel_pipe(channel);
+        return set_error(
+            error, VIPC_ERR_CANCEL_STUCK, VIPC_PHASE_CANCEL, ERROR_SEM_TIMEOUT);
+    }
+    ok = GetOverlappedResult(pipe, overlapped, &done, FALSE);
+    io_error = ok ? ERROR_SUCCESS : GetLastError();
+    (void)InterlockedExchange(&channel->read_pending, 0);
+    if (ok && done == 1u) {
+        channel->prefetched_valid = 1;
+    }
+    if (cancel_error != ERROR_SUCCESS) {
+        /* Outer wait_readable poisons this terminal native error. A poisoned
+         * channel must never be presented as a non-destructive TIMEOUT. */
+        return set_error(error, VIPC_ERR_IO, VIPC_PHASE_CANCEL, cancel_error);
+    }
+    if (did_timeout) {
+        if (ok && done == 0u) {
+            return map_io_error(
+                ERROR_BROKEN_PIPE, VIPC_PHASE_WAIT_READABLE, error);
+        }
+        /* A concurrent peer teardown may complete the overlapped read
+         * with BROKEN_PIPE/NO_DATA instead of OPERATION_ABORTED after the
+         * nominal deadline. That is a definitive transport failure, NOT a
+         * reusable readiness TIMEOUT. The caller must close its channel. */
+        if (!ok && io_error != ERROR_OPERATION_ABORTED) {
+            return map_io_error(io_error, VIPC_PHASE_WAIT_READABLE, error);
+        }
+        return set_error(
+            error, VIPC_ERR_TIMEOUT, VIPC_PHASE_WAIT_READABLE, ERROR_SEM_TIMEOUT);
+    }
+    return set_error(error, VIPC_ERR_IO, VIPC_PHASE_WAIT_READABLE, wait_error);
+}
+
 vipc_status vipc_channel_wait_readable(
     vipc_channel *channel,
     uint32_t timeout_ms,
@@ -1228,6 +1403,10 @@ vipc_status vipc_channel_wait_readable(
             break;
         }
 
+        if (channel->prefetched_valid) {
+            status = VIPC_OK;
+            break;
+        }
         if (!PeekNamedPipe(pipe, NULL, 0u, NULL, &available, NULL)) {
             status = map_io_error(
                 GetLastError(),
@@ -1249,22 +1428,17 @@ vipc_status vipc_channel_wait_readable(
                 ERROR_SEM_TIMEOUT);
             break;
         }
-        /*
-         * VIPC_READABLE_POLL_MS is a nominal poll period, not a wake period.
-         * Sleep() rounds up to the system timer tick (15.625 ms on a default
-         * Windows timer resolution), so the effective readiness period is the
-         * tick, not 2 ms. Measured on the v0.1.3 qualification host over 300 s
-         * of waiting: 0.104 % of one core while idle, 6.7-8.2 ms median and
-         * 14.1-15.0 ms p95 wake latency across three runs. That envelope is
-         * accepted for helper loops that poll a persistent channel; see
-         * docs/BENCHMARKS.md and decision D23.
-         */
-        Sleep(min_dword(remaining, VIPC_READABLE_POLL_MS));
+        /* A real kernel read-event replaces Sleep() polling. The byte is
+         * privately buffered, not lost or exposed as a destructive read.
+         * A timeout leaves the channel synchronized and retryable. */
+        status = wait_overlapped_first_byte(channel, pipe, remaining, error);
+        break;
     }
 
     /*
-     * A readiness timeout consumed no stream bytes, so the channel is still
-     * synchronized and stays usable. A definitive terminal failure (peer gone,
+     * A readiness timeout is logically non-destructive: a byte that wins the
+     * cancellation race is buffered for the next call, so the channel stays
+     * synchronized and usable. A definitive terminal failure (peer gone,
      * real I/O error) must not leave an apparently live channel behind: close it
      * here exactly the way send() and receive() do, so vipc_channel_is_open()
      * reports the truth and later calls report VIPC_ERR_NOT_CONNECTED.

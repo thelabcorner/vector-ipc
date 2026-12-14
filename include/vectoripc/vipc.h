@@ -20,8 +20,8 @@ extern "C" {
 
 #define VIPC_VERSION_MAJOR 0u
 #define VIPC_VERSION_MINOR 1u
-#define VIPC_VERSION_PATCH 3u
-#define VIPC_VERSION_STRING "0.1.3"
+#define VIPC_VERSION_PATCH 4u
+#define VIPC_VERSION_STRING "0.1.4"
 
 #define VIPC_ABI_VERSION 1u
 #define VIPC_ENDPOINT_MAX 80u
@@ -112,6 +112,11 @@ VIPC_API int vipc_endpoint_is_valid(const char *endpoint);
  * vipc_server_destroy() must not race an in-flight vipc_server_accept(). Use a
  * finite accept timeout to observe product shutdown, let accept return, then
  * destroy the server.
+ *
+ * On Windows a deadline can be followed by bounded cancellation settlement
+ * (VIPC_CANCEL_SETTLE_MS, plus OS scheduling). A recoverable accept timeout
+ * resets the listener. Unexpected cancellation failure or CANCEL_STUCK is
+ * terminal; a failed listener reset takes precedence over the prior outcome.
  */
 VIPC_API vipc_status vipc_server_create(
     const char *endpoint,
@@ -143,6 +148,9 @@ VIPC_API vipc_status vipc_client_connect(
  * vipc_channel_destroy() must not race an in-flight send/receive/wait. Finite
  * operation timeouts are the shutdown boundary: let active calls return/join
  * before destroying the channel.
+ * On Windows an expired pending framed operation closes the channel even if
+ * cancellation settles successfully or delivery completes late. Do not replay
+ * an ambiguously delivered frame on that channel.
  */
 VIPC_API void vipc_channel_destroy(vipc_channel *channel);
 VIPC_API int vipc_channel_is_open(const vipc_channel *channel);
@@ -150,13 +158,21 @@ VIPC_API uint32_t vipc_channel_peer_pid(const vipc_channel *channel);
 VIPC_API uint32_t vipc_channel_peer_session_id(const vipc_channel *channel);
 
 /*
- * Wait until at least one byte is readable without consuming stream data.
+ * Wait until at least one byte is logically readable without consuming
+ * caller-visible stream data. Windows may privately prefetch one byte;
+ * the next receive observes that byte exactly once, in original order.
  *
- * VIPC_OK means a subsequent receive can begin immediately. VIPC_ERR_TIMEOUT
- * means no bytes became readable before the deadline; unlike a receive timeout,
- * this is non-destructive and leaves the channel open/synchronized.
+ * VIPC_OK means a subsequent receive can begin immediately, not that a full
+ * frame is available. VIPC_ERR_TIMEOUT leaves the channel open/synchronized;
+ * a byte that completes during cancellation may be retained for the next call.
+ * A zero timeout checks readiness without starting a pending read.
  *
- * A definitive terminal failure - VIPC_ERR_PEER_CLOSED or a real I/O failure -
+ * The finite wait may be followed by VIPC_CANCEL_SETTLE_MS of cancellation
+ * settlement plus OS scheduling. Unexpected cancellation failure reports
+ * VIPC_ERR_IO/CANCEL; unsettled cancellation reports VIPC_ERR_CANCEL_STUCK/CANCEL.
+ *
+ * A definitive terminal failure (including peer closure, access denial,
+ * I/O failure or stuck cancellation)
  * is not a timeout: the channel is closed before returning, vipc_channel_is_open()
  * then reports 0, and later operations report VIPC_ERR_NOT_CONNECTED.
  *
