@@ -18,8 +18,11 @@ npm test
 npm run test:types
 ```
 
-Requires Node.js 20+, Python and the platform C/C++ toolchain required by
-node-gyp. Build from the complete repository because the addon compiles
+Source builds require Node.js 20.17+ in the 20.x line, or Node.js 22.9+,
+Python and a supported C/C++ toolchain. The pinned node-gyp 12.4.0
+recognizes both Visual Studio 2022 and Visual Studio 2026; use the locked
+build dependency rather than an older globally installed node-gyp.
+Build from the complete repository because the addon compiles
 the canonical native C sources. The addon uses stable Node-API v8, not
 V8 or Electron-specific bindings. The same Windows x64 build has been
 exercised in Node, Electron's actual main process, and Bun.

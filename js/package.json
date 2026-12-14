@@ -22,10 +22,10 @@
     "test:types": "tsc --noEmit --strict --module NodeNext --target ES2022 --lib ES2022,ESNext.Disposable tests/types.mts"
   },
   "engines": {
-    "node": ">=20"
+    "node": "^20.17.0 || >=22.9.0"
   },
   "devDependencies": {
-    "node-gyp": "^11.5.0",
+    "node-gyp": "12.4.0",
     "typescript": "7.0.2"
   }
 }

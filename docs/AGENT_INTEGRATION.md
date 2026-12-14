@@ -58,6 +58,9 @@ Node addon:
     npm run build
     npm test
 
+Source builds require Node.js 20.17+ in the 20.x line, or Node.js 22.9+.
+Use the lockfile-pinned node-gyp 12.4.0, which supports Visual Studio 2022
+and 2026. An older node-gyp may fail compiler discovery before compilation.
 The loader currently expects js/build/Release/vectoripc.node. For Electron
 packaging, ensure that exact loader-relative path survives packaging and the
 native addon is unpacked from ASAR. Verify actual installed application startup,

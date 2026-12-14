@@ -46,6 +46,7 @@ jobs:
         working-directory: js
         run: |
           npm ci --ignore-scripts
+          npm exec --offline -- node-gyp --version
           npm run build
       - name: Node.js native tests
         working-directory: js
