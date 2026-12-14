@@ -1,0 +1,14 @@
+# VectorIPC vendored native sources for vectoripc-sys
+# upstream-repository: https://github.com/thelabcorner/vector-ipc
+# upstream-tag: v0.1.3
+# upstream-commit: 13696f3e2d6965961db924ffab5f690ec628a3d7
+# license: MIT (see LICENSE in this directory)
+# provenance: byte-identical to tag v0.1.3 tree for these paths (git diff v0.1.3 HEAD -- src include CMakeLists.txt LICENSE is empty; HEAD daf0d4f955b30fa6786181642caa036e3dc81b7d)
+# format: <sha256>  <path relative to vendor/> sorted by path
+d699fef8b91f05371e9d5ee0d351b8fe493b83e58b92c71553e795c35a1733a3  LICENSE
+4671a0f1153080ed9eb132208f8470c49bdbf64a95a7314eb6b405aaa1a0b046  include/vectoripc/vipc.h
+6830dd55d32ec6f458317286bccf81fb150088c2d06c28a06756cfd248e8ae04  include/vectoripc/vipc_protocol.h
+3760865a5be6d271aca2933d7f78432f9ea01a7b4f0950446d9d12eebf1a98e0  src/core/vipc_protocol.c
+7ee81717b8a000e7380a876d06d5e936d44ed1e00cae7a9ab7fcf8170eeddc72  src/core/vipc_status.c
+06ad8fab7aec8c3c33feea75121823862e1d60de64f386b5af0a686209d5c45e  src/platform/posix/vipc_posix_unimplemented.c
+d387773a6ff510a866d5d4c3c1c768de4e7b19b359c67a8d161664aeb4def1ee  src/platform/win/vipc_win_pipe.c

@@ -1,8 +1,8 @@
 <div align="center">
 
-# VectorIPC: Bounded local IPC for scripting hosts and native plug-ins
+# VectorIPC: Bounded local IPC for native applications and scripting hosts
 
-### C11 transport core, C++17 ownership façade, and a live-certified Adobe ExtendScript ExternalObject bridge
+### C11 transport core, C++17 ownership façade, Rust SDK, and Adobe ExtendScript bridge
 
 [![Protocol](https://img.shields.io/badge/wire-VIPC%2F1.0-success)](#api)
 [![Fuzz](https://img.shields.io/badge/protocol-500k%20cases-purple)](#validation)
@@ -148,6 +148,7 @@ VectorIPC v0.1.3 is intentionally small: one fixed binary envelope, one public C
 - **Fixed 32-byte wire envelope**: explicit little-endian encode/decode under `VIPC/1.0`; the in-memory ABI descriptor is separate from wire layout.
 - **Stable C ABI v1**: fixed-width public scalar types with compile-time size/offset assertions for `vipc_error` and `vipc_message`.
 - **C++17 ownership façade**: move-only `vectoripc::Channel`, `Server`, and non-throwing `Error`; no second runtime or protocol.
+- **Rust SDK (source preview)**: safe `vectoripc` and raw `vectoripc-sys` crates, with RAII, split reader/writer ownership, typed errors and digest-verified native v0.1.3 sources. See [Rust SDK](rust/README.md).
 - **Persistent full-duplex channels**: one send and one reader-side operation may run concurrently; same-direction overlap returns `VIPC_ERR_BUSY`.
 - **Non-consuming readiness wait**: `vipc_channel_wait_readable()` lets a long-lived server poll idle channels without starting a framed read; readiness timeout is non-destructive and leaves the channel synchronized. A definitive peer-close/I-O failure closes the channel, so `vipc_channel_is_open()` stays honest. Readiness is poll-based and bounded by the 15.625 ms system timer tick, not by the nominal 2 ms poll constant — see [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 - **Bounded operations**: one deadline covers the whole send/receive/accept operation; once a framed receive starts, ambiguous timeout/cancellation states still poison the channel instead of risking frame desynchronization.
@@ -162,13 +163,13 @@ VectorIPC v0.1.3 is intentionally small: one fixed binary envelope, one public C
 
 ## Which artifact should I use?
 
-| | Native C | Native C++ | ExtendScript |
-|---|---|---|---|
-| Primary surface | `<vectoripc/vipc.h>` | `<vectoripc/vipc.hpp>` | `VectorIPC.jsx` |
-| Binary | `vectoripc.lib` | same `vectoripc.lib` | `VectorIPCExternalObject.dll` |
-| Runtime model | direct C ABI | header-only RAII over C ABI | synchronous ExternalObject calls |
-| Serialization | application-owned | application-owned | application-owned; optional ESON helpers |
-| Best for | helpers, plug-ins, native tools | C++ plug-ins/helpers | Illustrator ExtendScript |
+| | Native C | Native C++ | Rust (source preview) | ExtendScript |
+|---|---|---|---|---|
+| Primary surface | `<vectoripc/vipc.h>` | `<vectoripc/vipc.hpp>` | `vectoripc` | `VectorIPC.jsx` |
+| Binary | `vectoripc.lib` | same `vectoripc.lib` | native C compiled by Cargo | `VectorIPCExternalObject.dll` |
+| Runtime model | direct C ABI | header-only RAII over C ABI | synchronous RAII over C ABI | synchronous ExternalObject calls |
+| Serialization | application-owned | application-owned | application-owned | application-owned; optional ESON helpers |
+| Best for | helpers, plug-ins, native tools | C++ plug-ins/helpers | Rust services and desktop apps | Illustrator ExtendScript |
 
 **Rule of thumb:** share the service endpoint when components belong to the same application, but give each client its own channel.
 
@@ -187,9 +188,22 @@ Release assets include:
 
 For source consumers, pin `v0.1.3` rather than tracking the mutable `main` branch.
 
+The Rust SDK is available in the repository as a source preview; it is not included in the existing v0.1.3 release assets and is not announced as a crates.io release. The next native version, v0.1.4, is under development; event-driven readiness and cancellation changes are not part of the shipped v0.1.3 transport.
+
 ---
 
 ## Installation
+
+### Rust SDK (source preview)
+
+Add a path dependency on a checkout of this repository, preferably pinned to an exact commit containing the SDK:
+
+```toml
+[dependencies]
+vectoripc = { path = "../vector-ipc/rust" }
+```
+
+Run `cargo test --manifest-path rust/Cargo.toml --workspace --locked --all-targets` from the repository root. The SDK uses Windows named pipes; other platforms currently expose an unsupported-operation stub. See the [Rust SDK guide](rust/README.md) for examples, ownership rules, and build requirements.
 
 ### CMake dependency
 

@@ -1,0 +1,21 @@
+[package]
+name = "vectoripc-sys"
+version = "0.1.3"
+edition = "2021"
+rust-version = "1.77"
+license = "MIT"
+description = "Raw FFI bindings and reproducible native build for VectorIPC C ABI v1 (VIPC/1.0)"
+homepage = "https://github.com/thelabcorner/vector-ipc"
+repository = "https://github.com/thelabcorner/vector-ipc"
+links = "vectoripc"
+build = "build.rs"
+
+# The native library is compiled in-place from this repository's canonical
+# C sources (see build.rs). No git/network fetch happens at build time;
+# the only external build dependency is the `cc` compiler driver, pinned
+# exactly by the committed Cargo.lock.
+[build-dependencies]
+cc = "1.7.0"
+
+[lints.rust]
+missing_docs = "allow"

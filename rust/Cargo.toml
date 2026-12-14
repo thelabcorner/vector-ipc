@@ -1,0 +1,22 @@
+[workspace]
+members = [".", "vectoripc-sys"]
+resolver = "2"
+
+[package]
+name = "vectoripc"
+version = "0.1.3"
+edition = "2021"
+rust-version = "1.77"
+license = "MIT"
+description = "Safe idiomatic Rust SDK over the VectorIPC C ABI v1 (VIPC/1.0)"
+homepage = "https://github.com/thelabcorner/vector-ipc"
+repository = "https://github.com/thelabcorner/vector-ipc"
+
+[dependencies]
+vectoripc-sys = { version = "0.1.3", path = "vectoripc-sys" }
+
+[dev-dependencies]
+vectoripc-sys = { version = "0.1.3", path = "vectoripc-sys" }
+
+[lints.rust]
+missing_docs = "warn"

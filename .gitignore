@@ -1,6 +1,8 @@
 /build/
 /build-asan/
 /build-analyze/
+/rust/target/
+/rust/vectoripc-sys/target/
 /.idea/
 __pycache__/
 *.py[cod]
