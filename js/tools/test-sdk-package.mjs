@@ -27,6 +27,10 @@ try {
   const manifest=JSON.parse(readFileSync(join(installed,'sdk-manifest.json'),'utf8'));
   assert.equal(manifest.schema,1);
   assert.equal(manifest.abiVersion,1);
+  assert.equal(manifest.wireVersion,'1.0');
+  assert.equal(manifest.nodeApiVersion,8);
+  assert.equal(manifest.sourceCommit,execFileSync('git',['rev-parse','HEAD'],{cwd:js,encoding:'utf8'}).trim(),'artifact source commit');
+  assert.equal(manifest.packageVersion,manifest.nativeVersion+'-sdk.g'+manifest.sourceCommit.slice(0,12));
   assert.equal(manifest.platform,'win32'); assert.equal(manifest.architecture,'x64');
   const expected=manifest.files.map(x=>x.path).sort();
   const actual=files(installed).map(file=>relative(installed,file).replaceAll('\\','/')).filter(x=>x!=='sdk-manifest.json').sort();
@@ -41,6 +45,7 @@ try {
   run(process.execPath,['consumer.cjs']);
   run('bun',['consumer.mjs']);
   run('bun',['ffi.mjs']);
+  run(process.execPath,['interop.mjs']);
   // Type declarations resolve through the installed package, not source paths.
   run(process.execPath,[join(js,'node_modules','typescript','bin','tsc'),'--noEmit','--strict','--module','NodeNext','--target','ES2022','--lib','ES2022,ESNext.Disposable','types.mts','types.cts']);
   if(electron) {

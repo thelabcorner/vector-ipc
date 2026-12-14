@@ -22,6 +22,7 @@ sidecar under the repository's `build/sdk-distribution/` directory. It does
 not publish to npm. The package contains a per-file integrity manifest and
 its exact source commit. Binary reproducibility across compiler versions is
 not claimed. Windows x64 is the only distributed architecture for now.
+The host may still require the Microsoft Visual C++ runtime redistributable.
 
 Install the generated tarball in an independent consumer:
 

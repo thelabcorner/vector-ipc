@@ -49,6 +49,13 @@ try {
   const nativeVersion=JSON.parse(readFileSync(join(source,'package.json'),'utf8')).version;
   const sourceManifest=JSON.parse(readFileSync(join(js,'package.json'),'utf8'));
   if(sourceManifest.version!==nativeVersion) throw Error('SDK/native version mismatch');
+  const header=readFileSync(join(source,'include','vectoripc','vipc.h'),'utf8');
+  const protocol=readFileSync(join(source,'include','vectoripc','vipc_protocol.h'),'utf8');
+  const macro=(text,name)=>text.match(new RegExp('^#define '+name+' (.+)$','m'))?.[1]?.trim();
+  if(macro(header,'VIPC_VERSION_STRING')!==JSON.stringify(nativeVersion)||
+     macro(header,'VIPC_ABI_VERSION')!=='1u'||
+     macro(protocol,'VIPC_WIRE_MAJOR')!=='1u'||macro(protocol,'VIPC_WIRE_MINOR')!=='0u')
+    throw Error('Native version/ABI/wire contract mismatch');
   const version=nativeVersion+'-sdk.g'+commit.slice(0,12);
   const prebuild=join(stage,'prebuilds','win32-x64');
   mkdirSync(prebuild,{recursive:true});
@@ -84,7 +91,8 @@ try {
     'Native version: '+nativeVersion+' | C ABI 1 | VIPC/1.0 | source '+commit,
     '',
     'Install this local tarball with npm install --ignore-scripts <path-to-tarball>.',
-    'No native compiler, install script or separate runtime dependency is needed.',
+    'No native compiler, install script or npm runtime dependency is needed.',
+    'The host may require the Microsoft Visual C++ runtime redistributable.',
     'Use import { listen, connect } from "@thelabcorner/vectoripc";',
     'CommonJS: require("@thelabcorner/vectoripc").',
     'Bun direct FFI: import { Library, packagedLibraryPath } from "@thelabcorner/vectoripc/bun";',
