@@ -901,8 +901,13 @@ static vipc_status io_once(
             ERROR_INVALID_HANDLE);
     }
     if (ok) {
+        /* Even a buggy filter driver or test shim must not report an
+         * oversized completion as a successful frame or overrun offset. */
+        if (*kernel_done > length) {
+            return set_error(error, VIPC_ERR_IO, phase, ERROR_INVALID_DATA);
+        }
         *bytes_done = *kernel_done;
-        if (is_read && *bytes_done != 0u && *bytes_done <= length)
+        if (is_read && *bytes_done != 0u)
             CopyMemory(buffer, kernel_buffer, *bytes_done);
         return VIPC_OK;
     }
@@ -921,9 +926,11 @@ static vipc_status io_once(
         bytes_done,
         phase,
         error);
-    if (status == VIPC_OK && is_read && *bytes_done != 0u
-        && *bytes_done <= length) {
-        CopyMemory(buffer, kernel_buffer, *bytes_done);
+    if (status == VIPC_OK) {
+        if (*bytes_done > length)
+            return set_error(error, VIPC_ERR_IO, phase, ERROR_INVALID_DATA);
+        if (is_read && *bytes_done != 0u)
+            CopyMemory(buffer, kernel_buffer, *bytes_done);
     }
     return status;
 }
@@ -963,6 +970,9 @@ static vipc_status io_exact(
             phase,
             error);
         if (status != VIPC_OK) return status;
+        /* Redundant fail-closed defense before offset arithmetic. */
+        if (completed > remaining)
+            return set_error(error, VIPC_ERR_IO, phase, ERROR_INVALID_DATA);
         if (completed == 0u) {
             return set_error(
                 error,
@@ -1813,6 +1823,7 @@ vipc_status vipc_channel_receive(
     vipc_status status;
     ULONGLONG deadline;
     uint32_t remaining;
+    void *header_stage = NULL;
 
     vipc_error_clear(error);
     if (!channel
@@ -1848,6 +1859,15 @@ vipc_status vipc_channel_receive(
     }
 
     deadline = deadline_from_timeout(timeout_ms);
+    /* Reserve the first header read before consuming anything from the
+     * stream. Initial HeapAlloc OOM is retryable (no bytes transferred);
+     * later payload-stage OOM after a consumed header remains terminal. */
+    status = ensure_io_buffer(channel, 1, VIPC_WIRE_HEADER_SIZE,
+        &header_stage, VIPC_PHASE_READ_HEADER, error);
+    if (status != VIPC_OK) {
+        (void)InterlockedExchange(&channel->read_busy, 0);
+        return status;
+    }
     status = io_exact(
         channel,
         1,

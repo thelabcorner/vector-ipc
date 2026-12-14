@@ -179,18 +179,61 @@ static LPVOID WINAPI intercept_heap_realloc(
 static LPVOID g_expected_prefetch_buffer;
 static LPDWORD g_expected_prefetch_done;
 static volatile LONG g_prefetch_count_pointer_verified;
+static LPVOID g_expected_frame_read_buffer;
+static LPDWORD g_expected_frame_read_done;
+static LPVOID g_expected_frame_write_buffer;
+static LPDWORD g_expected_frame_write_done;
+static volatile LONG g_frame_read_count_verified;
+static volatile LONG g_frame_write_count_verified;
+/* Set exactly once by a fault test; one ReadFile/WriteFile returns TRUE
+ * with a fabricated completion count, without touching the real pipe. */
+static volatile LONG g_corrupt_completion; /* 1 read+1, 2 write+1, 3 read UINT32_MAX, 4 write UINT32_MAX */
+static volatile LONG g_corrupt_hits;
 static BOOL WINAPI intercept_read_file(
     HANDLE pipe, LPVOID buffer, DWORD length, LPDWORD done, LPOVERLAPPED pending) {
     if (buffer == g_expected_prefetch_buffer && length == 1u && pending) {
         (void)InterlockedExchange(&g_prefetch_count_pointer_verified,
             done == g_expected_prefetch_done ? 1 : -1);
     }
+    if (buffer == g_expected_frame_read_buffer && pending) {
+        (void)InterlockedExchange(&g_frame_read_count_verified,
+            done == g_expected_frame_read_done ? 1 : -1);
+    }
+    if (InterlockedCompareExchange(&g_corrupt_completion, 0, 1) == 1) {
+        *done = length + 1u;
+        (void)InterlockedIncrement(&g_corrupt_hits);
+        return TRUE;
+    }
+    if (InterlockedCompareExchange(&g_corrupt_completion, 0, 3) == 3) {
+        *done = UINT32_MAX;
+        (void)InterlockedIncrement(&g_corrupt_hits);
+        return TRUE;
+    }
     return ReadFile(pipe, buffer, length, done, pending);
+}
+static BOOL WINAPI intercept_write_file(
+    HANDLE pipe, LPCVOID buffer, DWORD length, LPDWORD done, LPOVERLAPPED pending) {
+    if (buffer == g_expected_frame_write_buffer && pending) {
+        (void)InterlockedExchange(&g_frame_write_count_verified,
+            done == g_expected_frame_write_done ? 1 : -1);
+    }
+    if (InterlockedCompareExchange(&g_corrupt_completion, 0, 2) == 2) {
+        *done = length + 1u;
+        (void)InterlockedIncrement(&g_corrupt_hits);
+        return TRUE;
+    }
+    if (InterlockedCompareExchange(&g_corrupt_completion, 0, 4) == 4) {
+        *done = UINT32_MAX;
+        (void)InterlockedIncrement(&g_corrupt_hits);
+        return TRUE;
+    }
+    return WriteFile(pipe, buffer, length, done, pending);
 }
 
 #define HeapAlloc intercept_heap_alloc
 #define HeapReAlloc intercept_heap_realloc
 #define ReadFile intercept_read_file
+#define WriteFile intercept_write_file
 #define CancelIoEx intercept_cancel_io_ex
 #define GetOverlappedResult intercept_get_overlapped_result
 #define WaitForSingleObject intercept_wait_for_single_object
@@ -199,6 +242,7 @@ static BOOL WINAPI intercept_read_file(
 #undef GetOverlappedResult
 #undef CancelIoEx
 #undef ReadFile
+#undef WriteFile
 #undef HeapReAlloc
 #undef HeapAlloc
 
@@ -835,8 +879,21 @@ static void run_staging_reuse(void) {
     realloc_after_warm = InterlockedCompareExchange(&g_realloc_calls, 0, 0);
     VERIFY(read_first != NULL && write_first != NULL,
         "warm framed request allocated channel-owned buffers");
+    g_expected_frame_read_buffer = read_first;
+    g_expected_frame_read_done = &p.client->read_io_done;
+    g_expected_frame_write_buffer = write_first;
+    g_expected_frame_write_done = &p.accepted->write_io_done;
+    (void)InterlockedExchange(&g_frame_read_count_verified, 0);
+    (void)InterlockedExchange(&g_frame_write_count_verified, 0);
     VERIFY(exact_frame_after_timeout(&p, 0x1202u),
         "second equal-size frame delivered exactly");
+    VERIFY(InterlockedCompareExchange(&g_frame_read_count_verified, 0, 0) == 1 &&
+        InterlockedCompareExchange(&g_frame_write_count_verified, 0, 0) == 1,
+        "framed ReadFile/WriteFile use channel-owned completion DWORDs");
+    g_expected_frame_read_buffer = NULL;
+    g_expected_frame_read_done = NULL;
+    g_expected_frame_write_buffer = NULL;
+    g_expected_frame_write_done = NULL;
     VERIFY(InterlockedCompareExchange(&g_realloc_calls, 0, 0) == realloc_after_warm,
         "warm equal-size requests perform zero HeapReAlloc calls");
     VERIFY(read_first == p.client->read_io_buffer &&
@@ -1012,7 +1069,114 @@ static void run_preheader_oom(void) {
     pipe_stop(&p);
 }
 
+/* A nonconforming Win32 completion count is not permitted to advance a
+ * frame offset or report a valid payload. These are test-only injected
+ * counts: the real Windows named-pipe API never legitimately overreports. */
+static void run_oversized_completion_rejected(void) {
+    uint32_t mode;
+    for (mode = 1u; mode <= 4u; ++mode) {
+        test_pipe p;
+        vipc_error err;
+        vipc_status status;
+        vipc_message message = { 0 };
+        uint8_t actual[8] = { 0u };
+        uint32_t count = 0u;
+        LONG hits_before;
+        if (!pipe_start(&p, 130u + mode)) {
+            VERIFY(0, "oversized-completion fixture peers accepted");
+            continue;
+        }
+        message.kind = VIPC_KIND_NOTIFY;
+        message.operation = VIPC_APP_OPERATION_MIN + 132u;
+        message.correlation_id = 0x2200u + mode;
+        message.payload_size = 0u;
+        hits_before = InterlockedCompareExchange(&g_corrupt_hits, 0, 0);
+        (void)InterlockedExchange(&g_corrupt_completion, (LONG)mode);
+        if (mode == 1u || mode == 3u) {
+            status = vipc_channel_receive(p.client, &message, actual,
+                (uint32_t)sizeof(actual), &count, 1000u, &err);
+            VERIFY(err.phase == VIPC_PHASE_READ_HEADER,
+                "invalid read completion preserves header phase");
+            VERIFY(count == 0u,
+                "invalid read completion never reports received payload");
+        } else {
+            status = vipc_channel_send(p.accepted, &message, NULL,
+                1000u, &err);
+            VERIFY(err.phase == VIPC_PHASE_WRITE_HEADER,
+                "invalid write completion preserves header phase");
+        }
+        (void)InterlockedExchange(&g_corrupt_completion, 0);
+        VERIFY(status == VIPC_ERR_IO && err.platform_code == ERROR_INVALID_DATA,
+            "oversized or wrapped completion fails closed with INVALID_DATA");
+        VERIFY(InterlockedCompareExchange(&g_corrupt_hits, 0, 0) - hits_before == 1,
+            "exactly one malformed completion was injected");
+        VERIFY(vipc_channel_is_open(mode == 1u || mode == 3u ? p.client : p.accepted) == 0,
+            "malformed native completion permanently poisons framed channel");
+        pipe_stop(&p);
+    }
+}
+
+/* A failure before the first ReadFile does not consume the frame: like the
+ * write preflight, it must permit a later retry. A failure after consuming
+ * a header must poison so a partially received frame is never replayed. */
+static void run_receive_header_oom_boundaries(void) {
+    test_pipe p;
+    vipc_message frame = { 0 }, received = { 0 };
+    vipc_error err;
+    vipc_status status;
+    uint8_t input[1024], output[1024] = { 0u };
+    uint32_t size = 0u;
+    void *stage = NULL;
+    LONG hits_before;
+    if (!pipe_start(&p, 135u)) {
+        VERIFY(0, "read-header preflight OOM fixture peers accepted");
+        return;
+    }
+    hits_before = InterlockedCompareExchange(&g_heap_failures, 0, 0);
+    (void)InterlockedExchange(&g_fail_next_heap_allocation, 1);
+    status = vipc_channel_receive(p.client, &received, output,
+        (uint32_t)sizeof(output), &size, 1000u, &err);
+    (void)InterlockedExchange(&g_fail_next_heap_allocation, 0);
+    VERIFY(status == VIPC_ERR_OUT_OF_MEMORY && err.phase == VIPC_PHASE_READ_HEADER &&
+        size == 0u && vipc_channel_is_open(p.client) == 1,
+        "first receive HeapAlloc OOM is retryable and consumes no header bytes");
+    VERIFY(InterlockedCompareExchange(&g_heap_failures, 0, 0) - hits_before == 1,
+        "one initial read-stage HeapAlloc was rejected");
+    VERIFY(exact_frame_after_timeout(&p, 0x2242u),
+        "receive after preheader OOM returns one intact recovered frame");
+    pipe_stop(&p);
+
+    if (!pipe_start(&p, 136u)) {
+        VERIFY(0, "read-payload post-header OOM fixture peers accepted");
+        return;
+    }
+    status = ensure_io_buffer(p.client, 1, VIPC_WIRE_HEADER_SIZE,
+        &stage, VIPC_PHASE_READ_HEADER, &err);
+    VERIFY(status == VIPC_OK && p.client->read_io_capacity < sizeof(input),
+        "payload growth fixture preallocates only the header stage");
+    memset(input, 0x3Au, sizeof(input));
+    frame.kind = VIPC_KIND_NOTIFY;
+    frame.operation = VIPC_APP_OPERATION_MIN + 132u;
+    frame.correlation_id = 0x2243u;
+    frame.payload_size = (uint32_t)sizeof(input);
+    status = vipc_channel_send(p.accepted, &frame, input, 1000u, &err);
+    VERIFY(status == VIPC_OK, "fixture buffers full frame before payload OOM");
+    hits_before = InterlockedCompareExchange(&g_heap_failures, 0, 0);
+    (void)InterlockedExchange(&g_fail_next_heap_allocation, 1);
+    status = vipc_channel_receive(p.client, &received, output,
+        (uint32_t)sizeof(output), &size, 1000u, &err);
+    (void)InterlockedExchange(&g_fail_next_heap_allocation, 0);
+    VERIFY(status == VIPC_ERR_OUT_OF_MEMORY && err.phase == VIPC_PHASE_READ_PAYLOAD &&
+        vipc_channel_is_open(p.client) == 0 && size == 0u,
+        "payload-stage OOM after header consumption is terminal");
+    VERIFY(InterlockedCompareExchange(&g_heap_failures, 0, 0) - hits_before == 1,
+        "exactly one read payload-stage HeapReAlloc was rejected");
+    pipe_stop(&p);
+}
+
 int main(void) {
+    run_oversized_completion_rejected();
+    run_receive_header_oom_boundaries();
     run_preheader_oom();
     run_multi_chunk_staging();
     run_staging_reuse();
