@@ -13,6 +13,7 @@ option(VIPC_BUILD_TESTS "Build VectorIPC tests" ON)
 option(VIPC_BUILD_BENCHMARKS "Build VectorIPC microbenchmarks" ON)
 option(VIPC_BUILD_EXTERNALOBJECT "Build the ExtendScript ExternalObject adapter" ON)
 option(VIPC_BUILD_CPP_TESTS "Build C++17 façade tests" ON)
+option(VIPC_BUILD_SHARED "Build the versioned C ABI shared library for foreign-language SDKs" OFF)
 
 if(VIPC_BUILD_TESTS AND VIPC_BUILD_CPP_TESTS)
     enable_language(CXX)
@@ -58,6 +59,10 @@ else()
     target_compile_options(vectoripc PRIVATE
         -Wall -Wextra -Wpedantic -Wshadow -Wconversion
     )
+endif()
+
+if(VIPC_BUILD_SHARED)
+    include(cmake/VectorIPCShared.cmake)
 endif()
 
 if(WIN32 AND VIPC_BUILD_EXTERNALOBJECT)

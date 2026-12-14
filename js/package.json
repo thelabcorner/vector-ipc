@@ -1,0 +1,31 @@
+{
+  "name": "@thelabcorner/vectoripc",
+  "version": "0.1.3",
+  "private": true,
+  "description": "VectorIPC native Node-API and Bun SDK source preview",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs",
+      "require": "./index.cjs"
+    },
+    "./bun": {
+      "types": "./bun.d.ts",
+      "import": "./bun.mjs"
+    }
+  },
+  "scripts": {
+    "build": "node-gyp rebuild",
+    "test": "node --test tests/node.test.mjs",
+    "test:types": "tsc --noEmit --strict --module NodeNext --target ES2022 --lib ES2022,ESNext.Disposable tests/types.mts"
+  },
+  "engines": {
+    "node": "^20.17.0 || >=22.9.0"
+  },
+  "devDependencies": {
+    "node-gyp": "12.4.0",
+    "typescript": "7.0.2"
+  }
+}

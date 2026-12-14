@@ -2,7 +2,7 @@
 
 # VectorIPC: Bounded local IPC for native applications and scripting hosts
 
-### C11 transport core, C++17 ownership façade, Rust SDK, and Adobe ExtendScript bridge
+### C11 transport core, C++17 ownership façade, Rust, Python, .NET and JavaScript SDKs, and Adobe ExtendScript bridge
 
 [![Protocol](https://img.shields.io/badge/wire-VIPC%2F1.0-success)](#api)
 [![Fuzz](https://img.shields.io/badge/protocol-500k%20cases-purple)](#validation)
@@ -149,6 +149,12 @@ VectorIPC v0.1.3 is intentionally small: one fixed binary envelope, one public C
 - **Stable C ABI v1**: fixed-width public scalar types with compile-time size/offset assertions for `vipc_error` and `vipc_message`.
 - **C++17 ownership façade**: move-only `vectoripc::Channel`, `Server`, and non-throwing `Error`; no second runtime or protocol.
 - **Rust SDK (source preview)**: safe `vectoripc` and raw `vectoripc-sys` crates, with RAII, split reader/writer ownership, typed errors and digest-verified native v0.1.3 sources. See [Rust SDK](rust/README.md).
+- **Foreign-language SDKs (source preview)**: [Python](python/README.md) and [.NET](dotnet/README.md) use an opt-in [versioned shared C ABI](docs/FOREIGN_SDKS.md), preserving the native transport, explicit library selection and bounded caller-owned buffers.
+- **JavaScript/TypeScript SDK (source preview)**: [Node-API and Bun FFI](js/README.md) provide bounded asynchronous Node.js/Electron/Bun integration and direct synchronous Bun native access.
+
+**Developing with an AI coding agent?** Start with the [agent integration
+manual](docs/AGENT_INTEGRATION.md) and [LLM documentation index](llms.txt)
+for exact APIs, ownership, error recovery, build commands and acceptance gates.
 - **Persistent full-duplex channels**: one send and one reader-side operation may run concurrently; same-direction overlap returns `VIPC_ERR_BUSY`.
 - **Non-consuming readiness wait**: `vipc_channel_wait_readable()` lets a long-lived server poll idle channels without starting a framed read; readiness timeout is non-destructive and leaves the channel synchronized. A definitive peer-close/I-O failure closes the channel, so `vipc_channel_is_open()` stays honest. Readiness is poll-based and bounded by the 15.625 ms system timer tick, not by the nominal 2 ms poll constant — see [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 - **Bounded operations**: one deadline covers the whole send/receive/accept operation; once a framed receive starts, ambiguous timeout/cancellation states still poison the channel instead of risking frame desynchronization.
