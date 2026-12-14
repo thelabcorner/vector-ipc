@@ -24,6 +24,21 @@ version, and ExtendScript wrapper version.
   Framed deadline expiry still closes the channel; no ambiguous replay.
 - Finite deadlines may include bounded cancellation settlement plus OS
   scheduling. See decision D24 and the public header for the updated contract.
+- The Windows channel now serializes pipe-handle use and close under shared/exclusive
+  short-lived leases, preventing check-to-use races against concurrent poison.
+- Framed overlapped I/O now stages caller input/output in persistent per-channel
+  buffers and retains both buffers and completion slots through catastrophic
+  cancellation, preventing the kernel from referencing returned stack frames or
+  Rust-borrowed payloads. Send/receive/readiness claim their direction busy slot
+  before checking channel revocation, preserving unresolved I/O quarantine.
+  The safety copies are intentional and require fresh release-performance proof.
+- To avoid retaining full 16 MiB payloads per channel, native overlapped staging
+  now uses a maximum 256 KiB chunk in each direction (512 KiB total per channel),
+  with geometric growth and persistent reuse. Write-stage allocation is
+  preflighted before any header bytes are written; a preflight OOM leaves the
+  channel open with no partial frame, allowing the caller to retry safely.
+  Fault tests inject an allocation failure and verify exact replay, and a
+  concurrent 1 MiB+37-byte transfer validates chunk ordering and boundaries.
 - C ABI 1, VIPC/1.0, exported symbols, layouts, endpoint trust model and
   CMake same-minor compatibility are unchanged. This is an unreleased
   candidate, not a published version or Task vendor authorization.

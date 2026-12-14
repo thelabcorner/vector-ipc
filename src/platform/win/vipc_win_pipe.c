@@ -17,8 +17,15 @@
 #define VIPC_CONNECT_POLL_MS 25u
 #define VIPC_CONNECT_SLEEP_MS 2u
 #define VIPC_DRAIN_CHUNK 4096u
+/* Staging preserves kernel pointer lifetime without retaining entire 16 MiB
+ * frames. Pipe buffers are 64 KiB; four buffers per I/O chunk amortizes
+ * syscalls while bounding high-water staging at 256 KiB per direction. */
+#define VIPC_IO_STAGE_CHUNK_BYTES (256u * 1024u)
 
 struct vipc_channel {
+    /* The short-lived Win32 API calls on pipe use this shared/exclusive
+     * lifetime gate. Never hold it while waiting for an overlapped event. */
+    SRWLOCK pipe_lifetime_lock;
     HANDLE pipe;
     HANDLE read_event;
     HANDLE write_event;
@@ -29,6 +36,17 @@ struct vipc_channel {
     volatile LONG read_pending;
     volatile LONG write_pending;
     volatile LONG poisoned;
+    /* Every asynchronous ReadFile/WriteFile uses channel-owned storage.
+     * On an unsettled cancellation, the destructor quarantines these buffers
+     * alongside OVERLAPPED and events. Never issue pending kernel I/O into a
+     * caller buffer, temporary header, or stack drain buffer. Per-direction
+     * busy gates serialize staging reuse and growth. */
+    void *read_io_buffer;
+    DWORD read_io_capacity;
+    DWORD read_io_done;
+    void *write_io_buffer;
+    DWORD write_io_capacity;
+    DWORD write_io_done;
     /* A completed overlapped 1-byte read used only as a non-destructive
      * readiness signal. read_busy serializes this slot with receive(). */
     uint8_t prefetched_byte;
@@ -124,6 +142,33 @@ static vipc_status map_io_error(DWORD winerr, vipc_phase phase, vipc_error *erro
     }
 }
 
+/*
+ * Pipe handle access is linearized with every native close. An atomic
+ * poisoned/pipe recheck alone leaves a TOCTOU interval in which the OS can
+ * recycle the numeric HANDLE before CancelIoEx/GetOverlappedResult runs.
+ * Hold a SHARED SRW lock across that *single* Win32 call. Close/abort takes
+ * EXCLUSIVE, so no API call can use a handle after CloseHandle.
+ * This lock NEVER wraps WaitForSingleObject or other kernel waits.
+ */
+static HANDLE acquire_channel_pipe(
+    vipc_channel *channel, HANDLE expected) {
+    HANDLE current;
+    AcquireSRWLockShared(&channel->pipe_lifetime_lock);
+    current = (HANDLE)InterlockedCompareExchangePointer(
+        (PVOID volatile *)&channel->pipe, NULL, NULL);
+    if (!current || current == INVALID_HANDLE_VALUE
+        || (expected && current != expected)
+        || InterlockedCompareExchange(&channel->poisoned, 0, 0) != 0) {
+        ReleaseSRWLockShared(&channel->pipe_lifetime_lock);
+        return NULL;
+    }
+    return current;
+}
+
+static void release_channel_pipe(vipc_channel *channel) {
+    ReleaseSRWLockShared(&channel->pipe_lifetime_lock);
+}
+
 static HANDLE take_pipe_handle(vipc_channel *channel) {
     return (HANDLE)InterlockedExchangePointer(
         (PVOID volatile *)&channel->pipe,
@@ -141,21 +186,23 @@ static HANDLE take_pipe_handle(vipc_channel *channel) {
 static void close_channel_pipe(vipc_channel *channel) {
     HANDLE pipe;
     if (!channel) return;
+    AcquireSRWLockExclusive(&channel->pipe_lifetime_lock);
     pipe = take_pipe_handle(channel);
-    if (!pipe || pipe == INVALID_HANDLE_VALUE) return;
-    (void)CloseHandle(pipe);
+    if (pipe && pipe != INVALID_HANDLE_VALUE) (void)CloseHandle(pipe);
+    ReleaseSRWLockExclusive(&channel->pipe_lifetime_lock);
 }
 
 /* Forced close for poisoned channels, where discarding unread data is desired. */
 static void abort_channel_pipe(vipc_channel *channel) {
     HANDLE pipe;
     if (!channel) return;
+    AcquireSRWLockExclusive(&channel->pipe_lifetime_lock);
     pipe = take_pipe_handle(channel);
-    if (!pipe || pipe == INVALID_HANDLE_VALUE) return;
-    if (channel->server_side) {
-        (void)DisconnectNamedPipe(pipe);
+    if (pipe && pipe != INVALID_HANDLE_VALUE) {
+        if (channel->server_side) (void)DisconnectNamedPipe(pipe);
+        (void)CloseHandle(pipe);
     }
-    (void)CloseHandle(pipe);
+    ReleaseSRWLockExclusive(&channel->pipe_lifetime_lock);
 }
 
 static void poison_channel(vipc_channel *channel) {
@@ -508,6 +555,7 @@ static vipc_status channel_from_pipe(
             ERROR_OUTOFMEMORY);
     }
 
+    InitializeSRWLock(&channel->pipe_lifetime_lock);
     channel->pipe = pipe;
     channel->server_side = server_side;
     channel->read_event = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -582,8 +630,75 @@ static vipc_status channel_from_pipe(
     return VIPC_OK;
 }
 
+/* Each guarded call acquires a short shared pipe-handle lease. The
+ * writer's exclusive close cannot run while the Win32 call is in flight.
+ * The expected HANDLE checks prevent use of a later/recycled pipe value. */
+static int guarded_get_overlapped_result(
+    vipc_channel *channel,
+    HANDLE expected,
+    OVERLAPPED *overlapped,
+    DWORD *done,
+    BOOL *ok,
+    DWORD *winerr) {
+    HANDLE pipe = acquire_channel_pipe(channel, expected);
+    if (!pipe) {
+        *ok = FALSE;
+        *winerr = ERROR_INVALID_HANDLE;
+        return 0;
+    }
+    *ok = GetOverlappedResult(pipe, overlapped, done, FALSE);
+    *winerr = *ok ? ERROR_SUCCESS : GetLastError();
+    release_channel_pipe(channel);
+    return 1;
+}
+
+static int guarded_cancel_io(
+    vipc_channel *channel,
+    HANDLE expected,
+    OVERLAPPED *overlapped,
+    BOOL *ok,
+    DWORD *winerr) {
+    HANDLE pipe = acquire_channel_pipe(channel, expected);
+    if (!pipe) {
+        *ok = FALSE;
+        *winerr = ERROR_INVALID_HANDLE;
+        return 0;
+    }
+    *ok = CancelIoEx(pipe, overlapped);
+    *winerr = *ok ? ERROR_SUCCESS : GetLastError();
+    release_channel_pipe(channel);
+    return 1;
+}
+
+static int guarded_io_start(
+    vipc_channel *channel,
+    HANDLE expected,
+    int is_read,
+    void *buffer,
+    DWORD length,
+    DWORD *done,
+    OVERLAPPED *overlapped,
+    BOOL *ok,
+    DWORD *winerr) {
+    HANDLE pipe = acquire_channel_pipe(channel, expected);
+    if (!pipe) {
+        *ok = FALSE;
+        *winerr = ERROR_INVALID_HANDLE;
+        return 0;
+    }
+    if (is_read) {
+        *ok = ReadFile(pipe, buffer, length, done, overlapped);
+    } else {
+        *ok = WriteFile(pipe, buffer, length, done, overlapped);
+    }
+    *winerr = *ok ? ERROR_SUCCESS : GetLastError();
+    release_channel_pipe(channel);
+    return 1;
+}
+
 static vipc_status finish_pending_io(
     vipc_channel *channel,
+    HANDLE expected_pipe,
     OVERLAPPED *overlapped,
     volatile LONG *pending,
     ULONGLONG deadline,
@@ -597,20 +712,28 @@ static vipc_status finish_pending_io(
 
     wait_result = WaitForSingleObject(overlapped->hEvent, wait_ms);
     if (wait_result == WAIT_OBJECT_0) {
-        if (!GetOverlappedResult(channel->pipe, overlapped, bytes_done, FALSE)) {
-            winerr = GetLastError();
+        BOOL completed;
+        if (!guarded_get_overlapped_result(
+                channel, expected_pipe, overlapped, bytes_done,
+                &completed, &winerr)) {
             (void)InterlockedExchange(pending, 0);
-            return map_io_error(winerr, phase, error);
+            return set_error(error, VIPC_ERR_NOT_CONNECTED, phase,
+                ERROR_INVALID_HANDLE);
         }
         (void)InterlockedExchange(pending, 0);
+        if (!completed) return map_io_error(winerr, phase, error);
         return VIPC_OK;
     }
 
     if (wait_result != WAIT_TIMEOUT) {
+        BOOL cancelled;
+        DWORD ignored_error;
         winerr = GetLastError();
-        (void)CancelIoEx(channel->pipe, overlapped);
-        (void)InterlockedExchange(&channel->poisoned, 1);
-        abort_channel_pipe(channel);
+        /* If a writer revoked the pipe, guarded_cancel_io refuses to query
+         * the old numeric HANDLE. The operation is terminal in either case. */
+        (void)guarded_cancel_io(
+            channel, expected_pipe, overlapped, &cancelled, &ignored_error);
+        poison_channel(channel);
         return set_error(error, VIPC_ERR_IO, phase, winerr);
     }
 
@@ -619,12 +742,14 @@ static vipc_status finish_pending_io(
      * Microsoft requires the OVERLAPPED storage to remain valid until the
      * cancellation itself completes, so allow a tiny bounded settle window.
      */
-    if (!CancelIoEx(channel->pipe, overlapped)) {
-        winerr = GetLastError();
-        if (winerr != ERROR_NOT_FOUND) {
-            /* A failed CancelIoEx is not a benign timeout. Save it until
-             * kernel settlement: OVERLAPPED and payload buffer must remain
-             * alive through GetOverlappedResult even on this failure. */
+    {
+        BOOL cancelled;
+        if (!guarded_cancel_io(
+                channel, expected_pipe, overlapped, &cancelled, &winerr)) {
+            cancel_error = ERROR_INVALID_HANDLE;
+        } else if (!cancelled && winerr != ERROR_NOT_FOUND) {
+            /* Preserve unexpected cancellation failures until after kernel
+             * settlement. A revoked HANDLE is never queried. */
             cancel_error = winerr;
         }
     }
@@ -634,14 +759,20 @@ static vipc_status finish_pending_io(
         (DWORD)VIPC_CANCEL_SETTLE_MS);
     if (wait_result == WAIT_OBJECT_0) {
         DWORD ignored = 0;
-        BOOL completed = GetOverlappedResult(
-            channel->pipe, overlapped, &ignored, FALSE);
-        DWORD completion_error = completed ? ERROR_SUCCESS : GetLastError();
+        BOOL completed = FALSE;
+        DWORD completion_error = ERROR_SUCCESS;
+        int handle_valid = guarded_get_overlapped_result(
+            channel, expected_pipe, overlapped, &ignored,
+            &completed, &completion_error);
         (void)InterlockedExchange(pending, 0);
         /* A framed receive/send timed out after ambiguous I/O delivery.
          * Always poison this channel regardless of the final classification;
          * never replay a partially delivered operation. */
         poison_channel(channel);
+        if (!handle_valid) {
+            return set_error(error, VIPC_ERR_NOT_CONNECTED, phase,
+                ERROR_INVALID_HANDLE);
+        }
         if (cancel_error != ERROR_SUCCESS) {
             return set_error(
                 error, VIPC_ERR_IO, VIPC_PHASE_CANCEL, cancel_error);
@@ -677,6 +808,53 @@ static vipc_status finish_pending_io(
         ERROR_SEM_TIMEOUT);
 }
 
+/* Overlapped I/O may outlive its cancelling API call. Keep the kernel's
+ * source/destination in channel-owned heap storage, not in io_exact's caller
+ * memory. The enclosing read_busy/write_busy gate serializes each direction:
+ * resizing is legal only after its previous operation settled. A stuck
+ * operation poisons the channel and its buffers are deliberately quarantined
+ * by vipc_channel_destroy until the kernel no longer owns them. */
+static vipc_status ensure_io_buffer(
+    vipc_channel *channel,
+    int is_read,
+    DWORD needed,
+    void **out_buffer,
+    vipc_phase phase,
+    vipc_error *error) {
+    void **slot = is_read ? &channel->read_io_buffer : &channel->write_io_buffer;
+    DWORD *capacity = is_read ? &channel->read_io_capacity : &channel->write_io_capacity;
+    void *next;
+    if (needed == 0u || needed > VIPC_IO_STAGE_CHUNK_BYTES) {
+        return set_error(error, VIPC_ERR_INVALID_ARGUMENT,
+            phase, ERROR_INVALID_PARAMETER);
+    }
+    if (needed > *capacity) {
+        HANDLE heap = GetProcessHeap();
+        DWORD target = *capacity >= 64u ? *capacity : 64u;
+        /* Geometric growth avoids one realloc for every slightly larger
+         * frame, while the bounded chunk cap prevents untrusted 16 MiB
+         * lengths from becoming long-lived per-channel reservations. */
+        while (target < needed) {
+            if (target >= VIPC_IO_STAGE_CHUNK_BYTES / 2u) {
+                target = VIPC_IO_STAGE_CHUNK_BYTES;
+                break;
+            }
+            target *= 2u;
+        }
+        next = *slot
+            ? HeapReAlloc(heap, 0, *slot, (SIZE_T)target)
+            : HeapAlloc(heap, 0, (SIZE_T)target);
+        if (!next) {
+            return set_error(error, VIPC_ERR_OUT_OF_MEMORY,
+                phase, ERROR_OUTOFMEMORY);
+        }
+        *slot = next;
+        *capacity = target;
+    }
+    *out_buffer = *slot;
+    return VIPC_OK;
+}
+
 static vipc_status io_once(
     vipc_channel *channel,
     int is_read,
@@ -694,45 +872,60 @@ static vipc_status io_once(
         is_read ? &channel->read_pending : &channel->write_pending;
     BOOL ok;
     DWORD winerr;
+    void *kernel_buffer = NULL;
+    DWORD *kernel_done = is_read
+        ? &channel->read_io_done : &channel->write_io_done;
+    vipc_status status;
+    HANDLE expected_pipe = (HANDLE)InterlockedCompareExchangePointer(
+        (PVOID volatile *)&channel->pipe, NULL, NULL);
+
+    /* The OS may retain lpBuffer beyond CANCEL_STUCK, regardless of a
+     * successful CloseHandle. A synchronous API cannot obligate the caller
+     * to preserve its stack/payload memory after return. */
+    status = ensure_io_buffer(channel, is_read, length,
+        &kernel_buffer, phase, error);
+    if (status != VIPC_OK) return status;
+    if (!is_read) CopyMemory(kernel_buffer, buffer, length);
 
     ZeroMemory(overlapped, sizeof(*overlapped));
     overlapped->hEvent = event_handle;
     (void)ResetEvent(event_handle);
     *bytes_done = 0;
+    *kernel_done = 0;
     (void)InterlockedExchange(pending, 0);
 
-    if (is_read) {
-        ok = ReadFile(
-            channel->pipe,
-            buffer,
-            length,
-            bytes_done,
-            overlapped);
-    } else {
-        ok = WriteFile(
-            channel->pipe,
-            buffer,
-            length,
-            bytes_done,
-            overlapped);
+    if (!guarded_io_start(
+            channel, expected_pipe, is_read, kernel_buffer, length, kernel_done,
+            overlapped, &ok, &winerr)) {
+        return set_error(error, VIPC_ERR_NOT_CONNECTED, phase,
+            ERROR_INVALID_HANDLE);
+    }
+    if (ok) {
+        *bytes_done = *kernel_done;
+        if (is_read && *bytes_done != 0u && *bytes_done <= length)
+            CopyMemory(buffer, kernel_buffer, *bytes_done);
+        return VIPC_OK;
     }
 
-    if (ok) return VIPC_OK;
-
-    winerr = GetLastError();
     if (winerr != ERROR_IO_PENDING) {
         return map_io_error(winerr, phase, error);
     }
 
     (void)InterlockedExchange(pending, 1);
-    return finish_pending_io(
+    status = finish_pending_io(
         channel,
+        expected_pipe,
         overlapped,
         pending,
         deadline,
         bytes_done,
         phase,
         error);
+    if (status == VIPC_OK && is_read && *bytes_done != 0u
+        && *bytes_done <= length) {
+        CopyMemory(buffer, kernel_buffer, *bytes_done);
+    }
+    return status;
 }
 
 static vipc_status io_exact(
@@ -758,6 +951,8 @@ static vipc_status io_exact(
     while (offset < length) {
         DWORD completed = 0;
         DWORD remaining = (DWORD)(length - offset);
+        if (remaining > VIPC_IO_STAGE_CHUNK_BYTES)
+            remaining = VIPC_IO_STAGE_CHUNK_BYTES;
         vipc_status status = io_once(
             channel,
             is_read,
@@ -1211,6 +1406,10 @@ void vipc_channel_destroy(vipc_channel *channel) {
 
     if (channel->read_event) (void)CloseHandle(channel->read_event);
     if (channel->write_event) (void)CloseHandle(channel->write_event);
+    /* Safe only after both overlapped operations have settled. Otherwise
+     * the quarantine above retains the kernel-owned backing storage. */
+    if (channel->read_io_buffer) (void)HeapFree(heap, 0, channel->read_io_buffer);
+    if (channel->write_io_buffer) (void)HeapFree(heap, 0, channel->write_io_buffer);
     (void)HeapFree(heap, 0, channel);
 }
 
@@ -1239,6 +1438,33 @@ uint32_t vipc_channel_peer_session_id(const vipc_channel *channel) {
 
 
 /*
+ * A concurrent writer is allowed to poison and abort this channel while a
+ * reader holds read_busy. That closes and clears channel->pipe; the captured
+ * numeric HANDLE may then be stale (and eventually reused). Re-check it at
+ * every kernel completion/cancel boundary, before querying the OVERLAPPED.
+ * Do not clear read_pending until the kernel read event has settled: destroy
+ * quarantines the channel while that OVERLAPPED might still be kernel-owned.
+ */
+static int read_wait_pipe_revoked(vipc_channel *channel, HANDLE captured) {
+    HANDLE current = (HANDLE)InterlockedCompareExchangePointer(
+        (PVOID volatile *)&channel->pipe, NULL, NULL);
+    return current != captured
+        || !current
+        || current == INVALID_HANDLE_VALUE
+        || InterlockedCompareExchange(&channel->poisoned, 0, 0) != 0;
+}
+
+static vipc_status read_wait_revoked_result(
+    vipc_channel *channel, vipc_error *error) {
+    if (WaitForSingleObject(channel->read_event, 0u) == WAIT_OBJECT_0) {
+        (void)InterlockedExchange(&channel->read_pending, 0);
+    }
+    return set_error(
+        error, VIPC_ERR_NOT_CONNECTED, VIPC_PHASE_WAIT_READABLE,
+        ERROR_INVALID_HANDLE);
+}
+
+/*
  * Event-driven, logically non-destructive readability wait.
  *
  * Windows has no waitable "pipe has bytes" event. A real 1-byte overlapped
@@ -1253,7 +1479,7 @@ static vipc_status wait_overlapped_first_byte(
     DWORD remaining,
     vipc_error *error) {
     OVERLAPPED *overlapped = &channel->read_overlapped;
-    DWORD done = 0u;
+    DWORD *done = &channel->read_io_done;
     DWORD wait_result;
     DWORD wait_error;
     DWORD io_error;
@@ -1265,30 +1491,41 @@ static vipc_status wait_overlapped_first_byte(
     overlapped->hEvent = channel->read_event;
     (void)ResetEvent(channel->read_event);
     (void)InterlockedExchange(&channel->read_pending, 0);
-    ok = ReadFile(
-        pipe, &channel->prefetched_byte, 1u, &done, overlapped);
+    *done = 0u;
+    if (!guarded_io_start(
+            channel, pipe, 1, &channel->prefetched_byte, 1u, done,
+            overlapped, &ok, &io_error)) {
+        return read_wait_revoked_result(channel, error);
+    }
     if (ok) {
-        if (done != 1u) {
+        if (*done != 1u) {
             return map_io_error(
                 ERROR_BROKEN_PIPE, VIPC_PHASE_WAIT_READABLE, error);
         }
         channel->prefetched_valid = 1;
         return VIPC_OK;
     }
-    io_error = GetLastError();
     if (io_error != ERROR_IO_PENDING) {
         return map_io_error(io_error, VIPC_PHASE_WAIT_READABLE, error);
     }
     (void)InterlockedExchange(&channel->read_pending, 1);
     wait_result = WaitForSingleObject(channel->read_event, remaining);
     if (wait_result == WAIT_OBJECT_0) {
-        ok = GetOverlappedResult(pipe, overlapped, &done, FALSE);
-        io_error = ok ? ERROR_SUCCESS : GetLastError();
+        if (read_wait_pipe_revoked(channel, pipe)) {
+            return read_wait_revoked_result(channel, error);
+        }
+        if (!guarded_get_overlapped_result(
+                channel, pipe, overlapped, done, &ok, &io_error)) {
+            return read_wait_revoked_result(channel, error);
+        }
         (void)InterlockedExchange(&channel->read_pending, 0);
+        if (read_wait_pipe_revoked(channel, pipe)) {
+            return read_wait_revoked_result(channel, error);
+        }
         if (!ok) {
             return map_io_error(io_error, VIPC_PHASE_WAIT_READABLE, error);
         }
-        if (done != 1u) {
+        if (*done != 1u) {
             return map_io_error(
                 ERROR_BROKEN_PIPE, VIPC_PHASE_WAIT_READABLE, error);
         }
@@ -1298,21 +1535,23 @@ static vipc_status wait_overlapped_first_byte(
 
     did_timeout = (wait_result == WAIT_TIMEOUT);
     wait_error = did_timeout ? ERROR_SEM_TIMEOUT : GetLastError();
+    if (read_wait_pipe_revoked(channel, pipe)) {
+        return read_wait_revoked_result(channel, error);
+    }
     /*
      * A timeout must not poison a byte stream. Cancel just this overlapped
      * read, then settle it (same 25ms native rule as receive/send). If a
      * simultaneous completion delivered a byte, preserve it for the next
      * readiness/receive attempt — never discard or replay it.
      */
-    if (!CancelIoEx(pipe, overlapped)) {
-        io_error = GetLastError();
-        if (io_error != ERROR_NOT_FOUND) {
-            /* A cancellation failure other than an already-completed read
-             * is NOT a benign readiness timeout. Still settle the event
-             * before returning a fatal cancellation error: the kernel owns
-             * both OVERLAPPED and the prefetch destination until then. */
-            cancel_error = io_error;
-        }
+    if (!guarded_cancel_io(
+            channel, pipe, overlapped, &ok, &io_error)) {
+        return read_wait_revoked_result(channel, error);
+    }
+    if (!ok && io_error != ERROR_NOT_FOUND) {
+        /* An unexpected cancellation failure is terminal; still settle
+         * kernel-owned OVERLAPPED and destination before returning. */
+        cancel_error = io_error;
     }
     wait_result = WaitForSingleObject(
         channel->read_event, (DWORD)VIPC_CANCEL_SETTLE_MS);
@@ -1325,10 +1564,18 @@ static vipc_status wait_overlapped_first_byte(
         return set_error(
             error, VIPC_ERR_CANCEL_STUCK, VIPC_PHASE_CANCEL, ERROR_SEM_TIMEOUT);
     }
-    ok = GetOverlappedResult(pipe, overlapped, &done, FALSE);
-    io_error = ok ? ERROR_SUCCESS : GetLastError();
+    if (read_wait_pipe_revoked(channel, pipe)) {
+        return read_wait_revoked_result(channel, error);
+    }
+    if (!guarded_get_overlapped_result(
+            channel, pipe, overlapped, done, &ok, &io_error)) {
+        return read_wait_revoked_result(channel, error);
+    }
     (void)InterlockedExchange(&channel->read_pending, 0);
-    if (ok && done == 1u) {
+    if (read_wait_pipe_revoked(channel, pipe)) {
+        return read_wait_revoked_result(channel, error);
+    }
+    if (ok && *done == 1u) {
         channel->prefetched_valid = 1;
     }
     if (cancel_error != ERROR_SUCCESS) {
@@ -1337,7 +1584,7 @@ static vipc_status wait_overlapped_first_byte(
         return set_error(error, VIPC_ERR_IO, VIPC_PHASE_CANCEL, cancel_error);
     }
     if (did_timeout) {
-        if (ok && done == 0u) {
+        if (ok && *done == 0u) {
             return map_io_error(
                 ERROR_BROKEN_PIPE, VIPC_PHASE_WAIT_READABLE, error);
         }
@@ -1369,19 +1616,23 @@ vipc_status vipc_channel_wait_readable(
             VIPC_PHASE_WAIT_READABLE,
             ERROR_INVALID_PARAMETER);
     }
-    if (!vipc_channel_is_open(channel)) {
-        return set_error(
-            error,
-            VIPC_ERR_NOT_CONNECTED,
-            VIPC_PHASE_WAIT_READABLE,
-            ERROR_INVALID_HANDLE);
-    }
+    /* Claim direction ownership before checking connection state. A delayed
+     * second reader must not pass a stale is_open() check then clear an
+     * earlier CANCEL_STUCK quarantine flag after the first reader exits. */
     if (InterlockedCompareExchange(&channel->read_busy, 1, 0) != 0) {
         return set_error(
             error,
             VIPC_ERR_BUSY,
             VIPC_PHASE_WAIT_READABLE,
             ERROR_BUSY);
+    }
+    if (!vipc_channel_is_open(channel)) {
+        (void)InterlockedExchange(&channel->read_busy, 0);
+        return set_error(
+            error,
+            VIPC_ERR_NOT_CONNECTED,
+            VIPC_PHASE_WAIT_READABLE,
+            ERROR_INVALID_HANDLE);
     }
 
     deadline = deadline_from_timeout(timeout_ms);
@@ -1407,12 +1658,26 @@ vipc_status vipc_channel_wait_readable(
             status = VIPC_OK;
             break;
         }
-        if (!PeekNamedPipe(pipe, NULL, 0u, NULL, &available, NULL)) {
-            status = map_io_error(
-                GetLastError(),
-                VIPC_PHASE_WAIT_READABLE,
-                error);
-            break;
+        {
+            HANDLE held_pipe = acquire_channel_pipe(channel, pipe);
+            BOOL readable;
+            DWORD winerr;
+            if (!held_pipe) {
+                status = read_wait_revoked_result(channel, error);
+                break;
+            }
+            readable = PeekNamedPipe(
+                held_pipe, NULL, 0u, NULL, &available, NULL);
+            winerr = readable ? ERROR_SUCCESS : GetLastError();
+            release_channel_pipe(channel);
+            if (read_wait_pipe_revoked(channel, pipe)) {
+                status = read_wait_revoked_result(channel, error);
+                break;
+            }
+            if (!readable) {
+                status = map_io_error(winerr, VIPC_PHASE_WAIT_READABLE, error);
+                break;
+            }
         }
         if (available != 0u) {
             status = VIPC_OK;
@@ -1460,6 +1725,8 @@ vipc_status vipc_channel_send(
     vipc_protocol_status protocol_status;
     vipc_status status;
     ULONGLONG deadline;
+    void *preflight_stage = NULL;
+    DWORD preflight_size;
 
     vipc_error_clear(error);
     if (!channel
@@ -1472,21 +1739,6 @@ vipc_status vipc_channel_send(
             VIPC_PHASE_WRITE_HEADER,
             ERROR_INVALID_PARAMETER);
     }
-    if (!vipc_channel_is_open(channel)) {
-        return set_error(
-            error,
-            VIPC_ERR_NOT_CONNECTED,
-            VIPC_PHASE_WRITE_HEADER,
-            ERROR_INVALID_HANDLE);
-    }
-
-    protocol_status = vipc_protocol_encode(message, header);
-    status = map_protocol_status(
-        protocol_status,
-        VIPC_PHASE_WRITE_HEADER,
-        error);
-    if (status != VIPC_OK) return status;
-
     if (InterlockedCompareExchange(&channel->write_busy, 1, 0) != 0) {
         return set_error(
             error,
@@ -1494,8 +1746,35 @@ vipc_status vipc_channel_send(
             VIPC_PHASE_WRITE_HEADER,
             ERROR_BUSY);
     }
+    if (!vipc_channel_is_open(channel)) {
+        (void)InterlockedExchange(&channel->write_busy, 0);
+        return set_error(
+            error,
+            VIPC_ERR_NOT_CONNECTED,
+            VIPC_PHASE_WRITE_HEADER,
+            ERROR_INVALID_HANDLE);
+    }
+    protocol_status = vipc_protocol_encode(message, header);
+    status = map_protocol_status(
+        protocol_status, VIPC_PHASE_WRITE_HEADER, error);
+    if (status != VIPC_OK) {
+        (void)InterlockedExchange(&channel->write_busy, 0);
+        return status;
+    }
 
     deadline = deadline_from_timeout(timeout_ms);
+    /* Reserve all outbound staging before emitting the frame header. A
+     * failed allocation must not leave a peer waiting on a partial frame. */
+    preflight_size = message->payload_size > VIPC_WIRE_HEADER_SIZE
+        ? message->payload_size : VIPC_WIRE_HEADER_SIZE;
+    if (preflight_size > VIPC_IO_STAGE_CHUNK_BYTES)
+        preflight_size = VIPC_IO_STAGE_CHUNK_BYTES;
+    status = ensure_io_buffer(channel, 0, preflight_size,
+        &preflight_stage, VIPC_PHASE_WRITE_PAYLOAD, error);
+    if (status != VIPC_OK) {
+        (void)InterlockedExchange(&channel->write_busy, 0);
+        return status;
+    }
     status = io_exact(
         channel,
         0,
@@ -1549,20 +1828,23 @@ vipc_status vipc_channel_receive(
     }
     *out_payload_size = 0u;
 
-    if (!vipc_channel_is_open(channel)) {
-        return set_error(
-            error,
-            VIPC_ERR_NOT_CONNECTED,
-            VIPC_PHASE_READ_HEADER,
-            ERROR_INVALID_HANDLE);
-    }
-
+    /* Busy ownership precedes open-state inspection, so an operation
+     * suspended before the CAS cannot revive a poisoned direction and
+     * overwrite a still-kernel-owned OVERLAPPED or staging buffer. */
     if (InterlockedCompareExchange(&channel->read_busy, 1, 0) != 0) {
         return set_error(
             error,
             VIPC_ERR_BUSY,
             VIPC_PHASE_READ_HEADER,
             ERROR_BUSY);
+    }
+    if (!vipc_channel_is_open(channel)) {
+        (void)InterlockedExchange(&channel->read_busy, 0);
+        return set_error(
+            error,
+            VIPC_ERR_NOT_CONNECTED,
+            VIPC_PHASE_READ_HEADER,
+            ERROR_INVALID_HANDLE);
     }
 
     deadline = deadline_from_timeout(timeout_ms);

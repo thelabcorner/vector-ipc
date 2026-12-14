@@ -1,0 +1,68 @@
+name: Native 0.1.4 candidate qualification
+
+# Source qualification only. This workflow must not tag, publish, install
+# into Task, or reinterpret green native tests as product release acceptance.
+on:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'include/**'
+      - 'cmake/**'
+      - 'CMakeLists.txt'
+      - 'tests/**'
+      - 'tools/**'
+      - 'AGENTS.md'
+      - '.github/workflows/native-014-qualification.yml'
+  push:
+    branches: ['feat/vectoripc-0.1.4-native-hardening']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64-native:
+    name: Windows 2022 / MSVC native+ASan+stress
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      # Never cache/reuse a previous candidate build across source revisions.
+      VIPC_CONFIG: Release
+      CMAKE_BUILD_PARALLEL_LEVEL: '4'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify candidate source provenance
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedVersion = '0.1.4'
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($version -ne $expectedVersion) { throw "Expected unreleased $expectedVersion candidate, got $version" }
+          if (Select-String -Path src/platform/win/vipc_win_pipe.c -Pattern '^<<<<<<< |^=======|^>>>>>>> ' -Quiet) {
+            throw "Unresolved native merge conflict"
+          }
+          Write-Output "Unreleased native candidate $version; no publish operation"
+      - name: C/C++ native tests and installed-package consumers
+        run: npm test
+      - name: MSVC native static analysis
+        run: npm run test:analyze
+      - name: MSVC AddressSanitizer native tests
+        run: npm run test:asan
+      - name: Saturation, timeout, cancellation and soak tests
+        run: npm run test:stress
+      - name: Publish failure diagnostic logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-014-windows-logs
+          path: |
+            build/Testing/Temporary/*.log
+            build-analyze/Testing/Temporary/*.log
+            build-asan/Testing/Temporary/*.log
+          if-no-files-found: ignore
+          retention-days: 7

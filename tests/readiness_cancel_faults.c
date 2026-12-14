@@ -33,9 +33,45 @@ static volatile LONG g_settle_error;
  * after the exact overlapped event is actually being waited on. */
 static HANDLE g_deadline_event;
 static volatile LONG g_deadline_hits;
+/* Wave11: deterministically simulate the writer's poison/pipe close just
+ * as an overlapped readiness wait is about to return to its reader. */
+struct vipc_channel;
+static void poison_channel(struct vipc_channel *channel);
+static struct vipc_channel *g_poison_target;
+static HANDLE g_poison_event;
+static HANDLE g_revoked_pipe;
+static volatile LONG g_poison_hits;
+static volatile LONG g_stale_result_queries;
+static volatile LONG g_stale_cancel_queries;
+static volatile LONG g_poison_wait_timeout;
+
+/* Deterministic real-API-call overlap: the GetOverlappedResult hook runs
+ * INSIDE the production shared pipe lease. Its concurrent writer cannot
+ * close that numeric handle until the Win32 completion query finishes. */
+static struct vipc_channel *g_midcall_channel;
+static HANDLE g_midcall_pipe;
+static HANDLE g_midcall_writer_started;
+static HANDLE g_midcall_writer_finished;
+static HANDLE g_midcall_writer_thread;
+static volatile LONG g_midcall_hit;
+static volatile LONG g_midcall_lease_valid;
+
+static DWORD WINAPI midcall_writer_main(LPVOID unused) {
+    (void)unused;
+    (void)SetEvent(g_midcall_writer_started);
+    poison_channel(g_midcall_channel);
+    (void)SetEvent(g_midcall_writer_finished);
+    return 0u;
+}
 
 static DWORD WINAPI intercept_wait_for_single_object(
     HANDLE target, DWORD timeout_ms) {
+    if (target == g_poison_event && timeout_ms != 0u
+        && InterlockedCompareExchange(&g_poison_hits, 1, 0) == 0) {
+        poison_channel(g_poison_target);
+        return InterlockedCompareExchange(&g_poison_wait_timeout, 0, 0)
+            ? WAIT_TIMEOUT : WAIT_OBJECT_0;
+    }
     if (target == g_deadline_event && timeout_ms != 0u
         && InterlockedCompareExchange(&g_deadline_hits, 1, 0) == 0) {
         SetLastError(ERROR_SEM_TIMEOUT);
@@ -45,7 +81,11 @@ static DWORD WINAPI intercept_wait_for_single_object(
 }
 
 static BOOL WINAPI intercept_cancel_io_ex(HANDLE pipe, LPOVERLAPPED pending) {
-    LONG mode = InterlockedExchange(&g_mode, 0);
+    LONG mode;
+    if (g_revoked_pipe && g_revoked_pipe == pipe) {
+        (void)InterlockedIncrement(&g_stale_cancel_queries);
+    }
+    mode = InterlockedExchange(&g_mode, 0);
     if (mode != 0) {
         (void)InterlockedIncrement(&g_interceptions);
         if (mode == 4 || mode == 5 || mode == 6) {
@@ -73,8 +113,33 @@ static BOOL WINAPI intercept_cancel_io_ex(HANDLE pipe, LPOVERLAPPED pending) {
 
 static BOOL WINAPI intercept_get_overlapped_result(
     HANDLE pipe, LPOVERLAPPED pending, LPDWORD done, BOOL wait) {
-    BOOL ok = GetOverlappedResult(pipe, pending, done, wait);
-    LONG override = InterlockedExchange(&g_settle_error, 0);
+    BOOL ok;
+    if (g_midcall_channel && g_midcall_pipe == pipe &&
+        InterlockedCompareExchange(&g_midcall_hit, 1, 0) == 0) {
+        DWORD flags = 0u;
+        DWORD writer_id = 0u;
+        g_midcall_writer_thread = CreateThread(
+            NULL, 0, midcall_writer_main, NULL, 0, &writer_id);
+        if (g_midcall_writer_thread &&
+            WaitForSingleObject(g_midcall_writer_started, 1000u)
+                == WAIT_OBJECT_0) {
+            /* The writer marks poisoned before attempting exclusive close.
+             * A read operation inside its SHARED lease must retain its
+             * kernel HANDLE until GetOverlappedResult returns. */
+            Sleep(15u);
+            if (WaitForSingleObject(g_midcall_writer_finished, 0u)
+                    == WAIT_TIMEOUT &&
+                GetHandleInformation(pipe, &flags)) {
+                (void)InterlockedExchange(&g_midcall_lease_valid, 1);
+            }
+        }
+    }
+    if (g_revoked_pipe && g_revoked_pipe == pipe) {
+        (void)InterlockedIncrement(&g_stale_result_queries);
+    }
+    LONG override;
+    ok = GetOverlappedResult(pipe, pending, done, wait);
+    override = InterlockedExchange(&g_settle_error, 0);
     if (override == -1) {
         *done = 0u;
         return TRUE;
@@ -86,6 +151,46 @@ static BOOL WINAPI intercept_get_overlapped_result(
     return ok;
 }
 
+/* Test-only allocation failure: verify pre-header reservation cannot emit
+ * an incomplete frame when HeapReAlloc rejects staging growth. The macros
+ * below affect only this test translation unit, never production symbols. */
+static volatile LONG g_fail_next_heap_allocation;
+static volatile LONG g_heap_failures;
+static volatile LONG g_realloc_calls;
+static LPVOID WINAPI intercept_heap_alloc(HANDLE heap, DWORD flags, SIZE_T length) {
+    if (InterlockedCompareExchange(&g_fail_next_heap_allocation, 0, 1) == 1) {
+        (void)InterlockedIncrement(&g_heap_failures);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    return HeapAlloc(heap, flags, length);
+}
+static LPVOID WINAPI intercept_heap_realloc(
+    HANDLE heap, DWORD flags, LPVOID previous, SIZE_T length) {
+    (void)InterlockedIncrement(&g_realloc_calls);
+    if (InterlockedCompareExchange(&g_fail_next_heap_allocation, 0, 1) == 1) {
+        (void)InterlockedIncrement(&g_heap_failures);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    return HeapReAlloc(heap, flags, previous, length);
+}
+
+static LPVOID g_expected_prefetch_buffer;
+static LPDWORD g_expected_prefetch_done;
+static volatile LONG g_prefetch_count_pointer_verified;
+static BOOL WINAPI intercept_read_file(
+    HANDLE pipe, LPVOID buffer, DWORD length, LPDWORD done, LPOVERLAPPED pending) {
+    if (buffer == g_expected_prefetch_buffer && length == 1u && pending) {
+        (void)InterlockedExchange(&g_prefetch_count_pointer_verified,
+            done == g_expected_prefetch_done ? 1 : -1);
+    }
+    return ReadFile(pipe, buffer, length, done, pending);
+}
+
+#define HeapAlloc intercept_heap_alloc
+#define HeapReAlloc intercept_heap_realloc
+#define ReadFile intercept_read_file
 #define CancelIoEx intercept_cancel_io_ex
 #define GetOverlappedResult intercept_get_overlapped_result
 #define WaitForSingleObject intercept_wait_for_single_object
@@ -93,6 +198,9 @@ static BOOL WINAPI intercept_get_overlapped_result(
 #undef WaitForSingleObject
 #undef GetOverlappedResult
 #undef CancelIoEx
+#undef ReadFile
+#undef HeapReAlloc
+#undef HeapAlloc
 
 typedef struct test_pipe {
     vipc_server *server;
@@ -185,10 +293,17 @@ static void run_mode(uint32_t mode) {
         return;
     }
     g_deadline_event = p.client->read_event;
+    g_expected_prefetch_buffer = &p.client->prefetched_byte;
+    g_expected_prefetch_done = &p.client->read_io_done;
+    (void)InterlockedExchange(&g_prefetch_count_pointer_verified, 0);
     (void)InterlockedExchange(&g_deadline_hits, 0);
     (void)InterlockedExchange(&g_mode, (LONG)mode);
     status = vipc_channel_wait_readable(p.client, 1000u, &err);
     g_deadline_event = NULL;
+    g_expected_prefetch_buffer = NULL;
+    g_expected_prefetch_done = NULL;
+    VERIFY(InterlockedCompareExchange(&g_prefetch_count_pointer_verified, 0, 0) == 1,
+        "readiness native ReadFile uses channel-resident completion DWORD");
     VERIFY(InterlockedCompareExchange(&g_deadline_hits, 0, 0) == 1,
         "readiness test reached a genuinely pending native wait");
     expected = mode == 1u ? VIPC_ERR_IO :
@@ -285,6 +400,12 @@ static void run_framed_receive_mode(uint32_t mode) {
         "framed recv preserves cancellation vs IO-phase provenance");
     VERIFY(received_len == 0u,
         "ambiguous framed receive never exposes partial untrusted payload");
+    VERIFY(p.client->read_io_buffer != NULL &&
+        p.client->read_io_capacity >= VIPC_WIRE_HEADER_SIZE,
+        "pending read owns stable channel-resident header staging");
+    VERIFY(p.client->read_io_buffer != (void *)payload &&
+        p.client->read_io_buffer != (void *)&received,
+        "pending read never writes into the caller's stack or payload");
     VERIFY(InterlockedCompareExchange(&g_interceptions, 0, 0) - calls_before == 1,
         "framed receive injected exactly one real pending-kernel cancellation");
     VERIFY(vipc_channel_is_open(p.client) == 0,
@@ -292,6 +413,17 @@ static void run_framed_receive_mode(uint32_t mode) {
     status = vipc_channel_wait_readable(p.client, 1u, &err);
     VERIFY(status == VIPC_ERR_NOT_CONNECTED,
         "framed receive cancellation never permits ambiguous request replay");
+    if (mode == 3u) {
+        LONG original_pending = InterlockedCompareExchange(
+            &p.client->read_pending, 0, 0);
+        status = vipc_channel_receive(p.client, &received, payload,
+            (uint32_t)sizeof(payload), &received_len, 1u, &err);
+        VERIFY(status == VIPC_ERR_NOT_CONNECTED,
+            "poisoned receive refuses a new same-direction operation");
+        VERIFY(InterlockedCompareExchange(
+            &p.client->read_pending, 0, 0) == original_pending,
+            "poisoned receive preserves prior unsettled IO quarantine flag");
+    }
     pipe_stop(&p);
 }
 
@@ -358,13 +490,28 @@ static void run_framed_send_mode(uint32_t mode) {
         "framed send injected exactly one pending-kernel write cancellation");
     VERIFY(vipc_channel_is_open(p.client) == 0,
         "framed send never leaves ambiguous delivery on a reusable channel");
-    status = vipc_channel_send(p.client, &sent, payload, 1u, &err);
-    VERIFY(status == VIPC_ERR_NOT_CONNECTED,
-        "framed send never retries ambiguous payload delivery");
-    /* Lifetime of the payload is protected until the pending kernel write
-     * settles, except in the quarantine case, where freeing this allocation
-     * would violate documented ReadFile/WriteFile async pointer rules. */
-    if (mode != 3u) (void)HeapFree(GetProcessHeap(), 0, payload);
+    VERIFY(p.client->write_io_buffer != NULL &&
+        p.client->write_io_capacity == VIPC_IO_STAGE_CHUNK_BYTES,
+        "pending payload write uses bounded channel-resident storage");
+    VERIFY(p.client->write_io_buffer != (void *)payload,
+        "pending kernel write never borrows the caller's heap buffer");
+    VERIFY(p.client->write_io_buffer != NULL &&
+        memcmp(p.client->write_io_buffer, payload, 32u) == 0,
+        "staged pending write retains the original caller payload");
+    {
+        LONG original_pending = InterlockedCompareExchange(
+            &p.client->write_pending, 0, 0);
+        status = vipc_channel_send(p.client, &sent, payload, 1u, &err);
+        VERIFY(status == VIPC_ERR_NOT_CONNECTED,
+            "framed send never retries ambiguous payload delivery");
+        VERIFY(InterlockedCompareExchange(
+            &p.client->write_pending, 0, 0) == original_pending,
+            "rejected poisoned write preserves prior unsettled quarantine");
+    }
+    /* Even CANCEL_STUCK must return ownership to the caller immediately:
+     * the kernel references channel-owned staging, never this allocation.
+     * Previously the test intentionally leaked caller payload for mode 3. */
+    (void)HeapFree(GetProcessHeap(), 0, payload);
     pipe_stop(&p);
 }
 
@@ -418,7 +565,461 @@ static void run_accept_mode(uint32_t mode) {
     vipc_server_destroy(server);
 }
 
+/*
+ * Wave11 W11-1: a simultaneous writer poison can close channel->pipe while
+ * the reader is waiting on its pending 1-byte OVERLAPPED. The test intercepts
+ * the exact kernel-event wait, performs the same channel poison transition
+ * as a writer send failure, then returns either a wake or a timeout. Never
+ * query/cancel the numeric handle after it was revoked. A later receive must
+ * fail NOT_CONNECTED, not expose a stale/foreign completion.
+ */
+static void run_writer_poison_during_read_wait(int timeout_leg) {
+    test_pipe p;
+    vipc_error err;
+    vipc_status status;
+    if (!pipe_start(&p, timeout_leg ? 71u : 70u)) {
+        VERIFY(0, "concurrent-poison test accepted same-user peers");
+        return;
+    }
+    g_deadline_event = NULL;
+    g_revoked_pipe = p.client->pipe;
+    g_poison_target = p.client;
+    g_poison_event = p.client->read_event;
+    (void)InterlockedExchange(&g_poison_hits, 0);
+    (void)InterlockedExchange(&g_stale_result_queries, 0);
+    (void)InterlockedExchange(&g_stale_cancel_queries, 0);
+    (void)InterlockedExchange(&g_poison_wait_timeout, timeout_leg ? 1 : 0);
+
+    status = vipc_channel_wait_readable(p.client, 1000u, &err);
+    g_poison_event = NULL;
+    g_poison_target = NULL;
+    g_revoked_pipe = NULL;
+    (void)InterlockedExchange(&g_poison_wait_timeout, 0);
+
+    VERIFY(InterlockedCompareExchange(&g_poison_hits, 0, 0) == 1,
+        "writer poison happened inside an actual pending readiness wait");
+    VERIFY(status == VIPC_ERR_NOT_CONNECTED,
+        "revoked-read readiness returns terminal NOT_CONNECTED, never TIMEOUT");
+    VERIFY(err.phase == VIPC_PHASE_WAIT_READABLE,
+        "revoked-read reports WAIT_READABLE provenance");
+    VERIFY(err.platform_code == ERROR_INVALID_HANDLE,
+        "revoked-read reports canonical INVALID_HANDLE platform code");
+    VERIFY(InterlockedCompareExchange(&g_stale_result_queries, 0, 0) == 0,
+        "no GetOverlappedResult queries revoked numeric HANDLE after wake");
+    VERIFY(InterlockedCompareExchange(&g_stale_cancel_queries, 0, 0) == 0,
+        "no CancelIoEx queries revoked numeric HANDLE after timeout");
+    VERIFY(vipc_channel_is_open(p.client) == 0,
+        "writer-poisoned channel stays terminal for all future reads");
+    status = vipc_channel_wait_readable(p.client, 10u, &err);
+    VERIFY(status == VIPC_ERR_NOT_CONNECTED,
+        "revoked pipe never resumes a stale prefetch or misleading timeout");
+    pipe_stop(&p);
+}
+
+/* The exact close boundary must wait for any in-flight OS syscall.
+ * A writer sets poisoned while the reader holds the shared lease; it MUST
+ * be unable to exchange/close the numeric HANDLE until that lease releases. */
+typedef struct close_lease_context {
+    vipc_channel *channel;
+    HANDLE started;
+    HANDLE finished;
+} close_lease_context;
+
+static DWORD WINAPI close_during_shared_lease(LPVOID opaque) {
+    close_lease_context *context = (close_lease_context *)opaque;
+    (void)SetEvent(context->started);
+    poison_channel(context->channel);
+    (void)SetEvent(context->finished);
+    return 0u;
+}
+
+static void run_close_blocked_by_lease(void) {
+    test_pipe p;
+    close_lease_context context;
+    HANDLE thread;
+    DWORD thread_id = 0u;
+    HANDLE original;
+    DWORD flags = 0u;
+    unsigned attempts = 0u;
+    vipc_error err;
+    vipc_status result;
+    if (!pipe_start(&p, 90u)) {
+        VERIFY(0, "lease close fixture peers accepted");
+        return;
+    }
+    memset(&context, 0, sizeof(context));
+    context.channel = p.client;
+    context.started = CreateEventW(NULL, TRUE, FALSE, NULL);
+    context.finished = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!context.started || !context.finished) {
+        VERIFY(0, "lease close events allocated");
+        if (context.started) CloseHandle(context.started);
+        if (context.finished) CloseHandle(context.finished);
+        pipe_stop(&p);
+        return;
+    }
+    original = p.client->pipe;
+    AcquireSRWLockShared(&p.client->pipe_lifetime_lock);
+    thread = CreateThread(NULL, 0, close_during_shared_lease,
+        &context, 0, &thread_id);
+    if (!thread) {
+        VERIFY(0, "lease close writer launched");
+        ReleaseSRWLockShared(&p.client->pipe_lifetime_lock);
+        CloseHandle(context.started);
+        CloseHandle(context.finished);
+        pipe_stop(&p);
+        return;
+    }
+    VERIFY(WaitForSingleObject(context.started, 1500u) == WAIT_OBJECT_0,
+        "writer thread entered before shared read lease ended");
+    while (InterlockedCompareExchange(&p.client->poisoned, 0, 0) == 0
+            && attempts++ < 300u) {
+        Sleep(1u);
+    }
+    VERIFY(InterlockedCompareExchange(&p.client->poisoned, 0, 0) == 1,
+        "writer marked channel poisoned while shared lease active");
+    VERIFY(WaitForSingleObject(context.finished, 0u) == WAIT_TIMEOUT,
+        "writer cannot complete close while shared pipe lease exists");
+    VERIFY(p.client->pipe == original,
+        "writer cannot steal/recycle numeric pipe HANDLE during system call");
+    VERIFY(GetHandleInformation(original, &flags),
+        "kernel handle remains valid until in-flight syscall lease ends");
+    ReleaseSRWLockShared(&p.client->pipe_lifetime_lock);
+    VERIFY(WaitForSingleObject(context.finished, 1500u) == WAIT_OBJECT_0,
+        "writer completes close after read lease releases");
+    VERIFY(p.client->pipe == NULL,
+        "writer closes pipe exactly once after exclusive lease acquisition");
+    result = vipc_channel_wait_readable(p.client, 0u, &err);
+    VERIFY(result == VIPC_ERR_NOT_CONNECTED,
+        "post-close readiness permanently returns NOT_CONNECTED");
+    (void)WaitForSingleObject(thread, 1500u);
+    CloseHandle(thread);
+    CloseHandle(context.started);
+    CloseHandle(context.finished);
+    pipe_stop(&p);
+}
+
+typedef struct midcall_readiness_context {
+    vipc_channel *channel;
+    vipc_status result;
+    vipc_error error;
+} midcall_readiness_context;
+
+static DWORD WINAPI midcall_reader_main(LPVOID opaque) {
+    midcall_readiness_context *context = (midcall_readiness_context *)opaque;
+    context->result = vipc_channel_wait_readable(
+        context->channel, 2000u, &context->error);
+    return 0u;
+}
+
+/* The writer tries to close while the production GetOverlappedResult hook
+ * itself is executing under a shared lifetime lease. The numeric handle
+ * must be usable inside the hooked Win32 call and closed immediately after
+ * the final guard releases. This detects the check-to-use race directly. */
+static void run_writer_close_during_kernel_result(void) {
+    test_pipe p;
+    midcall_readiness_context context;
+    HANDLE reader = NULL;
+    DWORD reader_id = 0u;
+    unsigned spins = 0u;
+    vipc_message message;
+    vipc_error error;
+    vipc_status sent;
+    uint8_t payload[8] = { 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u };
+    if (!pipe_start(&p, 92u)) {
+        VERIFY(0, "midcall fixture accepted real same-user peers");
+        return;
+    }
+    memset(&context, 0, sizeof(context));
+    memset(&message, 0, sizeof(message));
+    context.channel = p.client;
+    g_midcall_channel = p.client;
+    g_midcall_pipe = p.client->pipe;
+    g_midcall_writer_thread = NULL;
+    g_midcall_writer_started = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_midcall_writer_finished = CreateEventW(NULL, TRUE, FALSE, NULL);
+    (void)InterlockedExchange(&g_midcall_hit, 0);
+    (void)InterlockedExchange(&g_midcall_lease_valid, 0);
+    if (!g_midcall_writer_started || !g_midcall_writer_finished) {
+        VERIFY(0, "midcall synchronization events created");
+        g_midcall_channel = NULL;
+        if (g_midcall_writer_started) CloseHandle(g_midcall_writer_started);
+        if (g_midcall_writer_finished) CloseHandle(g_midcall_writer_finished);
+        pipe_stop(&p);
+        return;
+    }
+    reader = CreateThread(NULL, 0, midcall_reader_main,
+        &context, 0, &reader_id);
+    if (!reader) {
+        VERIFY(0, "midcall readiness worker started");
+        g_midcall_channel = NULL;
+        CloseHandle(g_midcall_writer_started);
+        CloseHandle(g_midcall_writer_finished);
+        pipe_stop(&p);
+        return;
+    }
+    while (InterlockedCompareExchange(&p.client->read_pending, 0, 0) == 0
+            && spins++ < 400u) {
+        Sleep(1u);
+    }
+    VERIFY(InterlockedCompareExchange(&p.client->read_pending, 0, 0) == 1,
+        "real 1-byte overlapped read pending before sending peer frame");
+    message.kind = VIPC_KIND_NOTIFY;
+    message.flags = VIPC_FLAG_NONE;
+    message.operation = VIPC_APP_OPERATION_MIN + 219u;
+    message.correlation_id = 0x199911u;
+    message.payload_size = (uint32_t)sizeof(payload);
+    sent = vipc_channel_send(
+        p.accepted, &message, payload, 1000u, &error);
+    VERIFY(sent == VIPC_OK,
+        "real peer can complete read while writer attempts handle close");
+    VERIFY(WaitForSingleObject(reader, 3000u) == WAIT_OBJECT_0,
+        "midcall reader exits after guarded native result");
+    if (g_midcall_writer_thread) {
+        VERIFY(WaitForSingleObject(
+                g_midcall_writer_finished, 1500u) == WAIT_OBJECT_0,
+            "poisoning writer proceeds after shared kernel result releases");
+        (void)WaitForSingleObject(g_midcall_writer_thread, 1000u);
+        CloseHandle(g_midcall_writer_thread);
+    }
+    g_midcall_channel = NULL;
+    g_midcall_pipe = NULL;
+    VERIFY(InterlockedCompareExchange(&g_midcall_hit, 0, 0) == 1,
+        "real GetOverlappedResult was intercepted inside the guarded lease");
+    VERIFY(InterlockedCompareExchange(&g_midcall_lease_valid, 0, 0) == 1,
+        "writer cannot close/reuse numeric HANDLE inside result syscall");
+    VERIFY(context.result == VIPC_ERR_NOT_CONNECTED,
+        "readiness observes concurrent writer revocation as terminal");
+    VERIFY(context.error.phase == VIPC_PHASE_WAIT_READABLE,
+        "concurrent close retains readiness error provenance");
+    VERIFY(vipc_channel_is_open(p.client) == 0,
+        "final poisoned channel cannot be reused");
+    CloseHandle(reader);
+    CloseHandle(g_midcall_writer_started);
+    CloseHandle(g_midcall_writer_finished);
+    g_midcall_writer_started = NULL;
+    g_midcall_writer_finished = NULL;
+    pipe_stop(&p);
+}
+
+/* Stable staging should allocate only when a larger operation is needed.
+ * After warm-up, repeated framed requests reuse the same read/write memory
+ * and preserve the wire bytes, including a growth transition. */
+static void run_staging_reuse(void) {
+    test_pipe p;
+    void *read_first;
+    void *write_first;
+    void *read_grown;
+    void *write_grown;
+    DWORD read_first_capacity;
+    DWORD write_first_capacity;
+    LONG realloc_after_warm;
+    LONG realloc_after_growth;
+    uint8_t large[256];
+    uint8_t copy[256] = { 0u };
+    vipc_message sent = { 0 }, received = { 0 };
+    vipc_error error;
+    vipc_status status;
+    uint32_t received_size = 0u;
+    uint32_t i;
+    if (!pipe_start(&p, 120u)) {
+        VERIFY(0, "staging reuse fixture peers accepted");
+        return;
+    }
+    VERIFY(exact_frame_after_timeout(&p, 0x1201u),
+        "warm staging frame delivered exactly");
+    read_first = p.client->read_io_buffer;
+    write_first = p.accepted->write_io_buffer;
+    read_first_capacity = p.client->read_io_capacity;
+    write_first_capacity = p.accepted->write_io_capacity;
+    realloc_after_warm = InterlockedCompareExchange(&g_realloc_calls, 0, 0);
+    VERIFY(read_first != NULL && write_first != NULL,
+        "warm framed request allocated channel-owned buffers");
+    VERIFY(exact_frame_after_timeout(&p, 0x1202u),
+        "second equal-size frame delivered exactly");
+    VERIFY(InterlockedCompareExchange(&g_realloc_calls, 0, 0) == realloc_after_warm,
+        "warm equal-size requests perform zero HeapReAlloc calls");
+    VERIFY(read_first == p.client->read_io_buffer &&
+        write_first == p.accepted->write_io_buffer &&
+        read_first_capacity == p.client->read_io_capacity &&
+        write_first_capacity == p.accepted->write_io_capacity,
+        "equal-size frames reuse both allocation pointers without growth");
+    for (i = 0u; i < sizeof(large); ++i) large[i] = (uint8_t)i;
+    sent.kind = VIPC_KIND_RESPONSE;
+    sent.flags = VIPC_FLAG_NONE;
+    sent.operation = VIPC_APP_OPERATION_MIN + 120u;
+    sent.correlation_id = 0x1203u;
+    sent.payload_size = (uint32_t)sizeof(large);
+    status = vipc_channel_send(p.accepted, &sent, large, 1000u, &error);
+    VERIFY(status == VIPC_OK, "large stage-growth frame sent");
+    if (status == VIPC_OK) {
+        status = vipc_channel_receive(p.client, &received, copy,
+            (uint32_t)sizeof(copy), &received_size, 1000u, &error);
+        VERIFY(status == VIPC_OK && received_size == sizeof(large) &&
+            received.correlation_id == sent.correlation_id &&
+            memcmp(large, copy, sizeof(large)) == 0,
+            "grown staging returns exact 256-byte payload");
+    }
+    VERIFY(p.client->read_io_capacity >= sizeof(large) &&
+        p.accepted->write_io_capacity >= sizeof(large),
+        "staging capacities grow for the larger payload");
+    read_grown = p.client->read_io_buffer;
+    write_grown = p.accepted->write_io_buffer;
+    realloc_after_growth = InterlockedCompareExchange(&g_realloc_calls, 0, 0);
+    VERIFY(exact_frame_after_timeout(&p, 0x1204u),
+        "small frame remains correct after staging growth");
+    VERIFY(InterlockedCompareExchange(&g_realloc_calls, 0, 0) == realloc_after_growth,
+        "returning to smaller frames triggers no staging reallocation");
+    VERIFY(read_grown == p.client->read_io_buffer &&
+        write_grown == p.accepted->write_io_buffer &&
+        p.client->read_io_capacity >= sizeof(large) &&
+        p.accepted->write_io_capacity >= sizeof(large),
+        "larger warmed stage buffers remain reusable without shrinking");
+    pipe_stop(&p);
+}
+
+/* Exceed staging cap by several chunks. The sender and receiver must run
+ * concurrently because a named pipe is not a 1 MiB mailbox. */
+typedef struct staged_large_send {
+    vipc_channel *channel;
+    uint8_t *bytes;
+    uint32_t size;
+    vipc_status status;
+} staged_large_send;
+
+static DWORD WINAPI send_large_frame(LPVOID context) {
+    staged_large_send *job = (staged_large_send *)context;
+    vipc_message msg = { 0 };
+    vipc_error error;
+    msg.kind = VIPC_KIND_NOTIFY;
+    msg.operation = VIPC_APP_OPERATION_MIN + 130u;
+    msg.correlation_id = 0x190014u;
+    msg.payload_size = job->size;
+    job->status = vipc_channel_send(job->channel, &msg, job->bytes,
+        10000u, &error);
+    return 0u;
+}
+
+static void run_multi_chunk_staging(void) {
+    test_pipe p;
+    staged_large_send job;
+    vipc_message received = { 0 };
+    vipc_error error;
+    uint8_t *actual = NULL;
+    HANDLE worker = NULL;
+    uint32_t received_size = 0u;
+    DWORD worker_id;
+    DWORD worker_result;
+    uint32_t index;
+    const uint32_t size = VIPC_IO_STAGE_CHUNK_BYTES * 4u + 37u;
+    if (!pipe_start(&p, 122u)) {
+        VERIFY(0, "large-frame staging fixture accepts peers");
+        return;
+    }
+    memset(&job, 0, sizeof(job));
+    job.channel = p.accepted;
+    job.size = size;
+    job.status = VIPC_ERR_INTERNAL;
+    job.bytes = (uint8_t *)HeapAlloc(GetProcessHeap(), 0, size);
+    actual = (uint8_t *)HeapAlloc(GetProcessHeap(), 0, size);
+    if (!job.bytes || !actual) {
+        VERIFY(0, "multi-chunk test allocates caller-owned buffers");
+        goto cleanup;
+    }
+    for (index = 0u; index < size; index++)
+        job.bytes[index] = (uint8_t)(index ^ (index >> 8));
+    worker = CreateThread(NULL, 0, send_large_frame, &job, 0, &worker_id);
+    if (!worker) {
+        VERIFY(0, "large-frame sender thread started");
+        goto cleanup;
+    }
+    VERIFY(vipc_channel_receive(p.client, &received, actual, size,
+        &received_size, 10000u, &error) == VIPC_OK &&
+        received_size == size &&
+        received.correlation_id == 0x190014u &&
+        memcmp(actual, job.bytes, size) == 0,
+        "1MiB+37 multi-chunk frame transmitted exactly without reordering");
+    worker_result = WaitForSingleObject(worker, 10000u);
+    VERIFY(worker_result == WAIT_OBJECT_0 && job.status == VIPC_OK,
+        "large-frame sender completes successfully");
+    VERIFY(p.client->read_io_capacity <= VIPC_IO_STAGE_CHUNK_BYTES &&
+        p.accepted->write_io_capacity <= VIPC_IO_STAGE_CHUNK_BYTES &&
+        p.client->read_io_capacity > 0u &&
+        p.accepted->write_io_capacity > 0u,
+        "per-channel stage high-water is capped at 256 KiB per direction");
+cleanup:
+    if (worker) {
+        (void)WaitForSingleObject(worker, 10000u);
+        CloseHandle(worker);
+    }
+    if (job.bytes) (void)HeapFree(GetProcessHeap(), 0, job.bytes);
+    if (actual) (void)HeapFree(GetProcessHeap(), 0, actual);
+    pipe_stop(&p);
+}
+
+/* A stage expansion allocation failure must happen BEFORE any framed
+ * header bytes escape. Recovery after the OOM should deliver exactly one
+ * complete frame on the original channel. */
+static void run_preheader_oom(void) {
+    test_pipe p;
+    vipc_message sent = { 0 }, received = { 0 };
+    vipc_error error;
+    uint8_t payload[1024], actual[1024] = { 0u };
+    uint32_t received_size = 0u;
+    DWORD old_capacity;
+    vipc_status status;
+    LONG old_failures;
+    uint32_t i;
+    if (!pipe_start(&p, 123u)) {
+        VERIFY(0, "preflight OOM fixture accepts peers");
+        return;
+    }
+    VERIFY(exact_frame_after_timeout(&p, 0x1205u),
+        "warm-small frame prepares a reallocation-only OOM");
+    old_capacity = p.accepted->write_io_capacity;
+    VERIFY(old_capacity < sizeof(payload),
+        "preflight test starts with smaller stage reservation");
+    for (i = 0u; i < sizeof(payload); ++i) payload[i] = (uint8_t)(i ^ 0x63u);
+    sent.kind = VIPC_KIND_NOTIFY;
+    sent.operation = VIPC_APP_OPERATION_MIN + 131u;
+    sent.correlation_id = 0x1206u;
+    sent.payload_size = (uint32_t)sizeof(payload);
+    old_failures = InterlockedCompareExchange(&g_heap_failures, 0, 0);
+    (void)InterlockedExchange(&g_fail_next_heap_allocation, 1);
+    status = vipc_channel_send(p.accepted, &sent, payload, 1000u, &error);
+    (void)InterlockedExchange(&g_fail_next_heap_allocation, 0);
+    VERIFY(status == VIPC_ERR_OUT_OF_MEMORY &&
+        error.phase == VIPC_PHASE_WRITE_PAYLOAD,
+        "staging expansion OOM fails before header transmission");
+    VERIFY(InterlockedCompareExchange(&g_heap_failures, 0, 0) - old_failures == 1,
+        "exactly one preflight HeapReAlloc was deliberately rejected");
+    VERIFY(p.accepted->write_io_capacity == old_capacity &&
+        vipc_channel_is_open(p.accepted) == 1,
+        "preflight OOM does not lose old buffer or poison channel");
+    status = vipc_channel_wait_readable(p.client, 0u, &error);
+    VERIFY(status == VIPC_ERR_TIMEOUT,
+        "preflight OOM never emits a partial header onto the wire");
+    status = vipc_channel_send(p.accepted, &sent, payload, 1000u, &error);
+    VERIFY(status == VIPC_OK, "complete frame can be retried after OOM");
+    if (status == VIPC_OK) {
+        status = vipc_channel_receive(p.client, &received, actual,
+            (uint32_t)sizeof(actual), &received_size, 1000u, &error);
+        VERIFY(status == VIPC_OK && received_size == sizeof(payload) &&
+            received.correlation_id == sent.correlation_id &&
+            memcmp(payload, actual, sizeof(payload)) == 0,
+            "single recovered frame matches full original payload");
+    }
+    pipe_stop(&p);
+}
+
 int main(void) {
+    run_preheader_oom();
+    run_multi_chunk_staging();
+    run_staging_reuse();
+    run_writer_close_during_kernel_result();
+    run_close_blocked_by_lease();
+    run_writer_poison_during_read_wait(0);
+    run_writer_poison_during_read_wait(1);
     run_mode(1u);
     run_mode(2u);
     run_mode(3u);
