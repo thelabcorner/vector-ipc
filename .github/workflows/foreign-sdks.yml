@@ -1,0 +1,54 @@
+name: Foreign SDKs
+
+on:
+  push:
+    paths: ['python/**', 'dotnet/**', 'cmake/**', 'CMakeLists.txt', 'src/**', 'include/**', '.github/workflows/foreign-sdks.yml']
+  pull_request:
+    paths: ['python/**', 'dotnet/**', 'cmake/**', 'CMakeLists.txt', 'src/**', 'include/**', '.github/workflows/foreign-sdks.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Configure native ABI
+        run: cmake -S . -B build -DVIPC_BUILD_SHARED=ON -DVIPC_BUILD_EXTERNALOBJECT=OFF -DVIPC_BUILD_TESTS=OFF -DVIPC_BUILD_BENCHMARKS=OFF -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build --config Release --parallel 4
+      - run: cmake --install build --config Release --prefix build/install
+      - name: Select native DLL
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"VECTORIPC_LIBRARY=$((Resolve-Path build/install/bin/vectoripc_abi1.dll).Path)" >> $env:GITHUB_ENV'
+      - name: Select native Linux library
+        if: runner.os == 'Linux'
+        shell: bash
+        run: echo "VECTORIPC_LIBRARY=$(realpath build/install/lib/libvectoripc_abi1.so)" >> "$GITHUB_ENV"
+      - name: Python native SDK
+        working-directory: python
+        run: python -m unittest discover -s tests -v
+      - name: Build managed SDK
+        run: dotnet build dotnet/VectorIPC.Tests/VectorIPC.Tests.csproj -c Release --nologo -warnaserror
+      - name: Test managed SDK
+        run: dotnet dotnet/VectorIPC.Tests/bin/Release/net8.0/VectorIPC.Tests.dll
+      - name: Cross-process interoperability
+        if: runner.os == 'Windows'
+        working-directory: python
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = (Get-Location).Path
+          python tests/interop_dotnet.py ../dotnet/VectorIPC.Tests/bin/Release/net8.0/VectorIPC.Tests.dll

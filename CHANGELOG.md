@@ -8,6 +8,8 @@ version, and ExtendScript wrapper version.
 
 ## [Unreleased]
 
+- Added an opt-in shared C ABI v1 library and source-preview Python and .NET SDKs. Both use the existing native transport and are qualified by cross-process interoperability tests; the static native build and existing release assets are unchanged.
+
 - Added a source-preview Rust SDK (`vectoripc` and `vectoripc-sys`) pinned to the native v0.1.3 implementation. Includes typed errors, owned channel/listener handles, finite deadlines, reusable receive buffers, split reader/writer ownership, ABI tests, and Windows integration tests.
 - Native source bytes are preserved across Git checkouts and verified against an explicit SHA-256 manifest during Cargo builds. This does not change the existing native release, ABI or wire protocol.
 

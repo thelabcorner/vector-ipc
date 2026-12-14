@@ -1,0 +1,22 @@
+LIBRARY vectoripc_abi1
+EXPORTS
+    vipc_abi_version
+    vipc_status_name
+    vipc_phase_name
+    vipc_error_clear
+    vipc_endpoint_is_valid
+    vipc_server_create
+    vipc_server_destroy
+    vipc_server_accept
+    vipc_client_connect
+    vipc_channel_destroy
+    vipc_channel_is_open
+    vipc_channel_peer_pid
+    vipc_channel_peer_session_id
+    vipc_channel_wait_readable
+    vipc_channel_send
+    vipc_channel_receive
+    vipc_protocol_validate
+    vipc_protocol_encode
+    vipc_protocol_decode
+    vipc_protocol_status_name
