@@ -39,6 +39,15 @@ version, and ExtendScript wrapper version.
   channel open with no partial frame, allowing the caller to retry safely.
   Fault tests inject an allocation failure and verify exact replay, and a
   concurrent 1 MiB+37-byte transfer validates chunk ordering and boundaries.
+- Wave 16/17 completion hardening: reject impossible over-reported Win32
+  ReadFile/WriteFile completion lengths before copying, advancing framed
+  offsets or treating a one-byte readiness prefetch as a reusable timeout;
+  preserve the original operation phase and report IO/INVALID_DATA. The
+  timeout-cancellation settle path is covered by native fault injection.
+- Receive-header staging is now preallocated before any bytes are consumed:
+  an initial allocation OOM leaves the channel open and its pending prefetch
+  byte intact for a retry. A later payload-stage allocation OOM after the
+  header was consumed still terminates the channel.
 - C ABI 1, VIPC/1.0, exported symbols, layouts, endpoint trust model and
   CMake same-minor compatibility are unchanged. This is an unreleased
   candidate, not a published version or Task vendor authorization.

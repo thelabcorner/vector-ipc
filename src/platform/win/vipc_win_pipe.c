@@ -703,6 +703,7 @@ static vipc_status finish_pending_io(
     volatile LONG *pending,
     ULONGLONG deadline,
     DWORD *bytes_done,
+    DWORD requested_length,
     vipc_phase phase,
     vipc_error *error) {
     DWORD wait_result;
@@ -772,6 +773,12 @@ static vipc_status finish_pending_io(
         if (!handle_valid) {
             return set_error(error, VIPC_ERR_NOT_CONNECTED, phase,
                 ERROR_INVALID_HANDLE);
+        }
+        /* Cancellation settlement can still report an impossible byte count.
+         * Check before returning the nominal timeout/cancel classification:
+         * never treat a nonconforming completion as a valid frame result. */
+        if (completed && ignored > requested_length) {
+            return set_error(error, VIPC_ERR_IO, phase, ERROR_INVALID_DATA);
         }
         if (cancel_error != ERROR_SUCCESS) {
             return set_error(
@@ -924,6 +931,7 @@ static vipc_status io_once(
         pending,
         deadline,
         bytes_done,
+        length,
         phase,
         error);
     if (status == VIPC_OK) {
@@ -1508,6 +1516,9 @@ static vipc_status wait_overlapped_first_byte(
         return read_wait_revoked_result(channel, error);
     }
     if (ok) {
+        if (*done > 1u)
+            return set_error(error, VIPC_ERR_IO,
+                VIPC_PHASE_WAIT_READABLE, ERROR_INVALID_DATA);
         if (*done != 1u) {
             return map_io_error(
                 ERROR_BROKEN_PIPE, VIPC_PHASE_WAIT_READABLE, error);
@@ -1535,6 +1546,9 @@ static vipc_status wait_overlapped_first_byte(
         if (!ok) {
             return map_io_error(io_error, VIPC_PHASE_WAIT_READABLE, error);
         }
+        if (*done > 1u)
+            return set_error(error, VIPC_ERR_IO,
+                VIPC_PHASE_WAIT_READABLE, ERROR_INVALID_DATA);
         if (*done != 1u) {
             return map_io_error(
                 ERROR_BROKEN_PIPE, VIPC_PHASE_WAIT_READABLE, error);
@@ -1585,6 +1599,11 @@ static vipc_status wait_overlapped_first_byte(
     if (read_wait_pipe_revoked(channel, pipe)) {
         return read_wait_revoked_result(channel, error);
     }
+    /* A corrupt one-byte prefetch completion is terminal. In particular,
+     * never classify an oversized settled byte count as reusable TIMEOUT. */
+    if (ok && *done > 1u)
+        return set_error(error, VIPC_ERR_IO,
+            VIPC_PHASE_WAIT_READABLE, ERROR_INVALID_DATA);
     if (ok && *done == 1u) {
         channel->prefetched_valid = 1;
     }

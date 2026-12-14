@@ -169,10 +169,15 @@ I/O failures are not timeouts: the channel is closed before the call returns, so
 readiness return that is neither `VIPC_OK`, `VIPC_ERR_TIMEOUT`, nor
 `VIPC_ERR_BUSY`.
 
-Readiness is delivered by a `PeekNamedPipe()` poll with a nominal 2 ms period.
-`Sleep()` rounds up to the system timer tick, so observed wake latency is
-tick-bounded rather than 2 ms — see [docs/BENCHMARKS.md](BENCHMARKS.md) and
-decision D23. The constant is a latency knob, never a promise.
+In shipping v0.1.3, readiness was a `PeekNamedPipe()`/`Sleep()` poll,
+quantized to the Windows scheduler tick; historical measurements are in
+[docs/BENCHMARKS.md](BENCHMARKS.md) and decision D23. **Unreleased native
+0.1.4** uses a one-byte overlapped `ReadFile` into a channel-owned prefetch
+slot and waits for its event without a scheduler-tick poll. A timeout cancels
+and settles that operation while preserving a successfully received byte for
+`receive()`; unexpected cancellation/completion errors are terminal. No
+application should infer a 2 ms latency guarantee or retain direct access to
+that private prefetch byte. See decision D24 and W17 fault-test evidence.
 
 ## Server/helper pattern
 

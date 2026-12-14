@@ -16,6 +16,9 @@
  *    -> terminal ACCESS_DENIED / WAIT_READABLE (not nominal timeout).
  * 6: cancellation completes, test completion shim reports success/0 bytes
  *    -> terminal PEER_CLOSED on read, IO/WRITE_FAULT on blocked write.
+ * 7/8: cancellation settles, but shim reports success with 2 or UINT_MAX
+ *    bytes for a one-byte readiness read (or > requested framed segment):
+ *    must return IO/INVALID_DATA in original I/O phase, never TIMEOUT.
  */
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -88,13 +91,14 @@ static BOOL WINAPI intercept_cancel_io_ex(HANDLE pipe, LPOVERLAPPED pending) {
     mode = InterlockedExchange(&g_mode, 0);
     if (mode != 0) {
         (void)InterlockedIncrement(&g_interceptions);
-        if (mode == 4 || mode == 5 || mode == 6) {
+        if (mode == 4 || mode == 5 || mode == 6 || mode == 7 || mode == 8) {
             /* Consume the real overlapped cancellation and override only
              * its completion classification in GetOverlappedResult. */
             (void)CancelIoEx(pipe, pending);
             (void)InterlockedExchange(&g_settle_error,
                 mode == 4 ? ERROR_BROKEN_PIPE :
-                mode == 5 ? ERROR_ACCESS_DENIED : -1);
+                mode == 5 ? ERROR_ACCESS_DENIED :
+                mode == 7 ? -2 : mode == 8 ? -3 : -1);
             return TRUE;
         }
         if (mode == 1 || mode == 2) {
@@ -140,8 +144,9 @@ static BOOL WINAPI intercept_get_overlapped_result(
     LONG override;
     ok = GetOverlappedResult(pipe, pending, done, wait);
     override = InterlockedExchange(&g_settle_error, 0);
-    if (override == -1) {
-        *done = 0u;
+    if (override == -1 || override == -2 || override == -3) {
+        *done = override == -1 ? 0u :
+            override == -2 ? 2u : UINT32_MAX;
         return TRUE;
     }
     if (override != 0) {
@@ -350,7 +355,7 @@ static void run_mode(uint32_t mode) {
         "readiness native ReadFile uses channel-resident completion DWORD");
     VERIFY(InterlockedCompareExchange(&g_deadline_hits, 0, 0) == 1,
         "readiness test reached a genuinely pending native wait");
-    expected = mode == 1u ? VIPC_ERR_IO :
+    expected = (mode == 1u || mode == 7u || mode == 8u) ? VIPC_ERR_IO :
         mode == 5u ? VIPC_ERR_ACCESS_DENIED :
         mode == 2u ? VIPC_ERR_TIMEOUT :
         (mode == 4u || mode == 6u) ? VIPC_ERR_PEER_CLOSED : VIPC_ERR_CANCEL_STUCK;
@@ -373,11 +378,12 @@ static void run_mode(uint32_t mode) {
         VERIFY(exact_frame_after_timeout(&p, 0x2002u),
             "reusable channel receives matching frame exactly once");
     } else {
-        if (mode == 4u || mode == 5u || mode == 6u) {
+        if (mode == 4u || mode == 5u || mode == 6u || mode == 7u || mode == 8u) {
             VERIFY(err.phase == VIPC_PHASE_WAIT_READABLE,
                 "late terminal settlement retains wait-readable phase");
-            VERIFY(err.platform_code == (uint32_t)((mode == 4u || mode == 6u)
-                ? ERROR_BROKEN_PIPE : ERROR_ACCESS_DENIED),
+            VERIFY(err.platform_code == (uint32_t)((mode == 7u || mode == 8u)
+                ? ERROR_INVALID_DATA :
+                (mode == 4u || mode == 6u) ? ERROR_BROKEN_PIPE : ERROR_ACCESS_DENIED),
                 "late terminal settlement preserves native failure code");
         } else {
             VERIFY(err.phase == VIPC_PHASE_CANCEL,
@@ -426,12 +432,15 @@ static void run_framed_receive_mode(uint32_t mode) {
     g_deadline_event = NULL;
     VERIFY(InterlockedCompareExchange(&g_deadline_hits, 0, 0) == 1,
         "framed receive reached a genuinely pending native header read");
-    expected = mode == 1u ? VIPC_ERR_IO :
+    expected = (mode == 1u || mode == 8u) ? VIPC_ERR_IO :
         mode == 2u ? VIPC_ERR_TIMEOUT :
         mode == 3u ? VIPC_ERR_CANCEL_STUCK :
         (mode == 4u || mode == 6u) ? VIPC_ERR_PEER_CLOSED : VIPC_ERR_ACCESS_DENIED;
     expected_phase = (mode == 1u || mode == 3u)
         ? VIPC_PHASE_CANCEL : VIPC_PHASE_READ_HEADER;
+    if (mode == 8u)
+        VERIFY(err.platform_code == ERROR_INVALID_DATA,
+            "oversized framed read settlement reports INVALID_DATA");
     if (status != expected || err.phase != expected_phase) {
         fprintf(stderr,
             "framed-mode=%lu status=%s phase=%s platform=%lu\n",
@@ -510,13 +519,16 @@ static void run_framed_send_mode(uint32_t mode) {
     g_deadline_event = NULL;
     VERIFY(InterlockedCompareExchange(&g_deadline_hits, 0, 0) == 1,
         "framed send reached a genuinely pending native payload write");
-    expected = mode == 1u ? VIPC_ERR_IO :
+    expected = (mode == 1u || mode == 8u) ? VIPC_ERR_IO :
         mode == 2u ? VIPC_ERR_TIMEOUT :
         mode == 3u ? VIPC_ERR_CANCEL_STUCK :
         mode == 4u ? VIPC_ERR_PEER_CLOSED :
         mode == 6u ? VIPC_ERR_IO : VIPC_ERR_ACCESS_DENIED;
     phase = (mode == 1u || mode == 3u)
         ? VIPC_PHASE_CANCEL : VIPC_PHASE_WRITE_PAYLOAD;
+    if (mode == 8u)
+        VERIFY(err.platform_code == ERROR_INVALID_DATA,
+            "oversized framed write settlement reports INVALID_DATA");
     if (status != expected || err.phase != phase) {
         fprintf(stderr, "framed-send-mode=%lu status=%s phase=%s platform=%lu\n",
             (unsigned long)mode, vipc_status_name(status),
@@ -1174,7 +1186,93 @@ static void run_receive_header_oom_boundaries(void) {
     pipe_stop(&p);
 }
 
+typedef struct prefetch_oom_wait_context {
+    vipc_channel *channel;
+    vipc_status result;
+    vipc_error error;
+} prefetch_oom_wait_context;
+
+static DWORD WINAPI prefetch_oom_wait_main(LPVOID opaque) {
+    prefetch_oom_wait_context *context = (prefetch_oom_wait_context *)opaque;
+    context->result = vipc_channel_wait_readable(
+        context->channel, 5000u, &context->error);
+    return 0u;
+}
+
+/* A readiness wait may have already transferred one wire byte into the
+ * private channel-owned prefetch slot before receive preflight HeapAlloc
+ * fails. Retry must neither discard nor duplicate that first header byte. */
+static void run_prefetched_header_oom_recovery(void) {
+    test_pipe p;
+    vipc_message m = { 0 }, received = { 0 };
+    vipc_error err;
+    uint8_t body[8] = { 9u, 7u, 5u, 3u, 1u, 2u, 4u, 6u };
+    uint8_t copied[8];
+    uint32_t copied_size = 0u;
+    vipc_status status;
+    LONG failures_before;
+    prefetch_oom_wait_context waiting;
+    HANDLE reader;
+    DWORD reader_id = 0u;
+    unsigned spins = 0u;
+    if (!pipe_start(&p, 140u)) {
+        VERIFY(0, "prefetch OOM fixture accepted native peers");
+        return;
+    }
+    m.kind = VIPC_KIND_NOTIFY;
+    m.operation = VIPC_APP_OPERATION_MIN + 133u;
+    m.correlation_id = 0x140014u;
+    m.payload_size = (uint32_t)sizeof(body);
+    memset(&waiting, 0, sizeof(waiting));
+    waiting.channel = p.client;
+    reader = CreateThread(NULL, 0, prefetch_oom_wait_main,
+        &waiting, 0, &reader_id);
+    if (!reader) {
+        VERIFY(0, "prefetch readiness worker launched");
+        pipe_stop(&p);
+        return;
+    }
+    while (InterlockedCompareExchange(&p.client->read_pending, 0, 0) == 0
+            && spins++ < 400u) Sleep(1u);
+    VERIFY(InterlockedCompareExchange(&p.client->read_pending, 0, 0) == 1,
+        "prefetch test entered the true pending one-byte overlapped read");
+    status = vipc_channel_send(p.accepted, &m, body, 1000u, &err);
+    VERIFY(status == VIPC_OK, "prefetch OOM sends intact wire frame");
+    VERIFY(WaitForSingleObject(reader, 5000u) == WAIT_OBJECT_0,
+        "prefetch readiness worker settled after peer sent frame");
+    CloseHandle(reader);
+    status = waiting.result;
+    VERIFY(status == VIPC_OK && p.client->prefetched_valid == 1 &&
+        p.client->read_io_buffer == NULL,
+        "readiness prefetches one byte before header stage allocation");
+    memset(copied, 0xA5, sizeof(copied));
+    failures_before = InterlockedCompareExchange(&g_heap_failures, 0, 0);
+    (void)InterlockedExchange(&g_fail_next_heap_allocation, 1);
+    status = vipc_channel_receive(p.client, &received, copied,
+        (uint32_t)sizeof(copied), &copied_size, 1000u, &err);
+    (void)InterlockedExchange(&g_fail_next_heap_allocation, 0);
+    VERIFY(status == VIPC_ERR_OUT_OF_MEMORY && err.phase == VIPC_PHASE_READ_HEADER &&
+        vipc_channel_is_open(p.client) == 1 &&
+        p.client->prefetched_valid == 1 && copied_size == 0u &&
+        InterlockedCompareExchange(&p.client->read_busy, 0, 0) == 0,
+        "header OOM retains prefetched byte and safely releases read busy slot");
+    VERIFY(InterlockedCompareExchange(&g_heap_failures, 0, 0) - failures_before == 1,
+        "precisely one prefetched header stage HeapAlloc was rejected");
+    VERIFY(copied[0] == 0xA5u && copied[7] == 0xA5u,
+        "failed preflight does not touch caller output memory");
+    status = vipc_channel_receive(p.client, &received, copied,
+        (uint32_t)sizeof(copied), &copied_size, 1000u, &err);
+    VERIFY(status == VIPC_OK && copied_size == sizeof(body) &&
+        received.correlation_id == m.correlation_id &&
+        received.operation == m.operation &&
+        memcmp(copied, body, sizeof(body)) == 0 &&
+        p.client->prefetched_valid == 0,
+        "recovering prefetch OOM delivers exact one-time header and payload");
+    pipe_stop(&p);
+}
+
 int main(void) {
+    run_prefetched_header_oom_recovery();
     run_oversized_completion_rejected();
     run_receive_header_oom_boundaries();
     run_preheader_oom();
@@ -1190,18 +1288,22 @@ int main(void) {
     run_mode(4u);
     run_mode(5u);
     run_mode(6u);
+    run_mode(7u);
+    run_mode(8u);
     run_framed_receive_mode(1u);
     run_framed_receive_mode(2u);
     run_framed_receive_mode(3u);
     run_framed_receive_mode(4u);
     run_framed_receive_mode(5u);
     run_framed_receive_mode(6u);
+    run_framed_receive_mode(8u);
     run_framed_send_mode(1u);
     run_framed_send_mode(2u);
     run_framed_send_mode(3u);
     run_framed_send_mode(4u);
     run_framed_send_mode(5u);
     run_framed_send_mode(6u);
+    run_framed_send_mode(8u);
     run_accept_mode(1u);
     run_accept_mode(2u);
     run_accept_mode(3u);
