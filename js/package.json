@@ -18,6 +18,8 @@
   },
   "scripts": {
     "build": "node-gyp rebuild",
+    "pack:sdk": "node tools/pack-sdk.mjs",
+    "test:package": "node tools/test-sdk-package.mjs",
     "test": "node --test tests/node.test.mjs",
     "test:types": "tsc --noEmit --strict --module NodeNext --target ES2022 --lib ES2022,ESNext.Disposable tests/types.mts"
   },

@@ -34,6 +34,22 @@ authentication, multiplexer or auto-reconnect logic is provided by core.
 
 ## 2. Build and integration verification
 
+### Installable Windows x64 distribution preview
+
+Prefer an independently verified, commit-pinned SDK tarball when integrating
+into an existing application rather than copying a build directory. From a
+clean committed full checkout, run `npm ci --ignore-scripts` and
+`npm run pack:sdk` in js. The result includes the native addon, shared DLL,
+runtime and type entry points, source commit, per-file SHA-256 manifest, and
+an external tarball SHA-256 sidecar. Verify the sidecar against a trusted
+artifact source before installing. Use `npm install --ignore-scripts <tarball>`
+in the consumer, then import `@thelabcorner/vectoripc`; Bun direct FFI imports
+`Library` and `packagedLibraryPath` from `@thelabcorner/vectoripc/bun`.
+No registry publication is implied. The Windows x64 preview contains native
+binaries; do not substitute them for other platforms/architectures.
+Run `npm run test:package -- <tarball> --electron` in the SDK checkout
+to verify external installation and runtime/type contracts.
+
 Pin the source commit in the consumer's dependency manifest or vendor record.
 Record platform/architecture, native build identity, C ABI and wire version.
 Build on the intended target architecture; never assume a native x64 artifact

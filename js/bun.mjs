@@ -1,9 +1,18 @@
 // Explicit synchronous FFI surface. Use only in a dedicated worker for blocking I/O.
 import { dlopen, FFIType as F, ptr } from 'bun:ffi';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 const U = F.u32, P = F.ptr, V = F.void, I = F.i32;
 export const MAX_PAYLOAD = 16 * 1024 * 1024;
 export const MAX_TIMEOUT_MS = 30000;
+// Packaged SDKs contain an explicitly selected, same-architecture C ABI.
+export function packagedLibraryPath() {
+  if (process.platform !== 'win32' || process.arch !== 'x64')
+    throw new Error('No packaged VectorIPC FFI library for this platform/architecture');
+  const path = fileURLToPath(new URL('./prebuilds/win32-x64/vectoripc_abi1.dll', import.meta.url));
+  if (!existsSync(path)) throw new Error('No packaged DLL; build the shared ABI and pass its explicit path');
+  return realpathSync(path);
+}
 const signature = (args, returns=U) => ({args,returns});
 function integer(n,max,name) {
   if (!Number.isInteger(n)||n<0||n>max) throw new RangeError(name);

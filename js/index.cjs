@@ -1,7 +1,14 @@
 'use strict';
 const { resolve } = require('node:path');
+const { existsSync } = require('node:fs');
 const { Buffer } = require('node:buffer');
-const native = require(resolve(__dirname, 'build/Release/vectoripc.node'));
+const packaged = resolve(__dirname, 'prebuilds', process.platform + '-' + process.arch, 'vectoripc.node');
+const development = resolve(__dirname, 'build/Release/vectoripc.node');
+// A staged SDK is closed over its own prebuild, not the host's PATH.
+const isDistribution = existsSync(resolve(__dirname, 'sdk-manifest.json'));
+if (isDistribution && !existsSync(packaged))
+  throw new Error('VectorIPC SDK has no prebuild for ' + process.platform + '-' + process.arch);
+const native = require(isDistribution ? packaged : development);
 const MAX_PAYLOAD = 16 * 1024 * 1024;
 const MAX_TIMEOUT_MS = 30000;
 const token = Symbol('VectorIPC owner');
