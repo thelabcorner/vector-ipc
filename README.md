@@ -1,6 +1,11 @@
 <div align="center">
 
-# VectorIPC: Bounded local IPC for native applications and scripting hosts
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme-hero/hero-still.svg">
+  <img src="assets/readme-hero/hero.svg" alt="VectorIPC. Bounded local IPC. Two independently moving, framed byte streams pass through a cutaway double conduit between native process endpoints." width="100%">
+</picture>
+
+Bounded local IPC for native applications and scripting hosts
 
 ### C11 transport core, C++17 ownership façade, Rust, Python, .NET and JavaScript SDKs, and Adobe ExtendScript bridge
 

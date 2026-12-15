@@ -1,0 +1,91 @@
+{
+  "repo": "vector-ipc",
+  "title": "VectorIPC",
+  "subtitle": "Bounded local IPC.",
+  "description": "Two independently moving, framed byte streams pass through a cutaway double conduit between native process endpoints.",
+  "versions": {
+    "sieve": "15ce4ab6d9b5021e63f156a1c1683f36158a179f",
+    "phasor": "00c45d604b15c9178000f2b9d264e4b5a2deba2d"
+  },
+  "viewBox": [
+    0,
+    0,
+    1200,
+    400
+  ],
+  "duration": 8000,
+  "fps": 16,
+  "svgSha256": "62289543d799611c80e21abdfdc4900f881775461884ee260a8432882b7068ad",
+  "stillSha256": "9e0918446269472b6c5f34c180abf1896c959f46c7c473d10a2e42efa625b0f8",
+  "sieveReport": {
+    "strategy": "hybrid",
+    "objective": "playback",
+    "width": 216,
+    "height": 156,
+    "columns": 216,
+    "rows": 156,
+    "cells": 33696,
+    "intervals": 128,
+    "sampleCount": 4346784,
+    "durationMs": 8000,
+    "fps": 16,
+    "bytes": 2583316,
+    "staticCells": 30554,
+    "dynamicCells": 3142,
+    "changedCells": 86736,
+    "loopSeamCells": 0,
+    "cohorts": 1131,
+    "tracks": 247,
+    "paths": 248,
+    "geometryCopies": 89366,
+    "selectionScore": 3595028,
+    "candidateBytes": {
+      "cohorts": 1100643,
+      "intervals": 1718687,
+      "dyadic": 2596401,
+      "hybrid": 2583316
+    },
+    "candidateMetrics": {
+      "cohorts": {
+        "bytes": 1100643,
+        "tracks": 1131,
+        "paths": 1132,
+        "geometryCopies": 3142,
+        "score": 5733219
+      },
+      "intervals": {
+        "bytes": 1718687,
+        "tracks": 1753,
+        "paths": 1754,
+        "geometryCopies": 44662,
+        "score": 8898975,
+        "peakVisibleTracks": 121
+      },
+      "dyadic": {
+        "bytes": 2596401,
+        "tracks": 244,
+        "paths": 245,
+        "geometryCopies": 89876,
+        "score": 3595825,
+        "peakVisibleTracks": 5
+      },
+      "hybrid": {
+        "bytes": 2583316,
+        "tracks": 247,
+        "paths": 248,
+        "geometryCopies": 89366,
+        "score": 3595028,
+        "peakVisibleTracks": 6
+      }
+    },
+    "skippedCandidates": [
+      "frames"
+    ],
+    "skipReasons": {
+      "frames": "byte lower bound"
+    },
+    "frameError": "zero at sampled grid states",
+    "continuousError": "not certified"
+  },
+  "phasorReport": null
+}
