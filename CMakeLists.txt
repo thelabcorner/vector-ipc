@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(VectorIPC VERSION 0.1.3 LANGUAGES C)
+project(VectorIPC VERSION 0.1.4 LANGUAGES C)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -211,6 +211,29 @@ if(VIPC_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
 
+    # Compile the Windows transport into a test-only translation unit so
+    # CancelIoEx return paths can be simulated without production hooks.
+    if(WIN32)
+        add_executable(vectoripc_readiness_cancel_faults
+            tests/readiness_cancel_faults.c
+            src/core/vipc_protocol.c
+            src/core/vipc_status.c
+        )
+        target_include_directories(vectoripc_readiness_cancel_faults PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+        )
+        target_compile_definitions(vectoripc_readiness_cancel_faults PRIVATE
+            _WIN32_WINNT=0x0601
+        )
+        target_link_libraries(vectoripc_readiness_cancel_faults PRIVATE advapi32)
+        if(MSVC)
+            target_compile_options(vectoripc_readiness_cancel_faults PRIVATE /W4 /WX /sdl /guard:cf)
+            target_link_options(vectoripc_readiness_cancel_faults PRIVATE /guard:cf)
+        endif()
+        add_test(NAME vectoripc_readiness_cancel_faults
+            COMMAND vectoripc_readiness_cancel_faults)
+    endif()
+
     if(MSVC)
         foreach(vipc_test_target
             vectoripc_protocol_fuzz
@@ -332,6 +355,22 @@ if(VIPC_BUILD_BENCHMARKS)
     if(MSVC)
         target_compile_options(vectoripc_readiness_idle_bench PRIVATE /W4 /WX /sdl /guard:cf)
         target_link_options(vectoripc_readiness_idle_bench PRIVATE /guard:cf)
+    endif()
+
+    if(WIN32)
+        # Task's actual four-channel / 250ms wait cadence, not one 60s wait.
+        # An opt-in benchmark target; NOT part of routine CTest or release.
+        add_executable(vectoripc_readiness_slice_bench
+            benchmarks/readiness_slice_bench.c
+        )
+        target_link_libraries(vectoripc_readiness_slice_bench PRIVATE vectoripc)
+        target_include_directories(vectoripc_readiness_slice_bench PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+        )
+        if(MSVC)
+            target_compile_options(vectoripc_readiness_slice_bench PRIVATE /W4 /WX /sdl /guard:cf)
+            target_link_options(vectoripc_readiness_slice_bench PRIVATE /guard:cf)
+        endif()
     endif()
 endif()
 

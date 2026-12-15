@@ -82,7 +82,17 @@ The ExternalObject boundary is legacy, synchronous, and version-sensitive:
 
 - Header encode/decode is allocation-free.
 - Persistent channels are the primary path.
-- Do not copy payload bytes merely to serialize the envelope.
+- Do not copy payload bytes merely to serialize the envelope. **Exception:**
+  Windows overlapped `ReadFile`/`WriteFile` must use channel-owned bounded
+  staging because a timeout/cancellation may return before kernel completion;
+  a caller's stack or borrowed slice must not remain kernel-addressable.
+  Keep the max stage allocation at 256 KiB per direction and stream larger
+  frames through chunks, preserving the single operation deadline. Preflight
+  a write's required stage memory before emitting the 32-byte wire header.
+- Keep `read_busy`/`write_busy` ownership before the post-CAS poison/open check:
+  a stale same-direction caller must never reset an unresolved `OVERLAPPED`,
+  event, or pending quarantine flag. Distinguish pipe HANDLE lifetime from
+  channel object lifetime; `destroy` must not race a call under the public API.
 - Benchmark warm latency, cold connection, throughput, CPU, allocation count,
   and binary size.
 - Report environment, warmups, sample count, median, p95, and correctness gate.

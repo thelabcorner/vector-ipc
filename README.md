@@ -156,7 +156,7 @@ VectorIPC v0.1.3 is intentionally small: one fixed binary envelope, one public C
 manual](docs/AGENT_INTEGRATION.md) and [LLM documentation index](llms.txt)
 for exact APIs, ownership, error recovery, build commands and acceptance gates.
 - **Persistent full-duplex channels**: one send and one reader-side operation may run concurrently; same-direction overlap returns `VIPC_ERR_BUSY`.
-- **Non-consuming readiness wait**: `vipc_channel_wait_readable()` lets a long-lived server poll idle channels without starting a framed read; readiness timeout is non-destructive and leaves the channel synchronized. A definitive peer-close/I-O failure closes the channel, so `vipc_channel_is_open()` stays honest. Readiness is poll-based and bounded by the 15.625 ms system timer tick, not by the nominal 2 ms poll constant — see [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+- **Non-consuming readiness wait**: `vipc_channel_wait_readable()` lets a long-lived server poll idle channels without starting a framed read; readiness timeout is non-destructive and leaves the channel synchronized. A definitive peer-close/I-O failure closes the channel, so `vipc_channel_is_open()` stays honest. In the unreleased 0.1.4 candidate, idle readiness is event-driven using a private one-byte overlapped prefetch, rather than the 0.1.3 timer-tick polling path; historical 0.1.3 results remain in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 - **Bounded operations**: one deadline covers the whole send/receive/accept operation; once a framed receive starts, ambiguous timeout/cancellation states still poison the channel instead of risking frame desynchronization.
 - **16 MiB native wire limit**: exact-boundary tests exercise payload sizes through `VIPC_MAX_PAYLOAD_BYTES`.
 - **Local Windows security boundary**: current-user DACL, `PIPE_REJECT_REMOTE_CLIENTS`, Windows-session-scoped endpoints, and peer PID/session metadata.
@@ -529,7 +529,7 @@ Durable design decisions are recorded in [docs/DECISIONS.md](docs/DECISIONS.md).
 
 - v0.1.3 implements the transport only on Windows; the POSIX source is intentionally an unsupported stub.
 - `vipc_channel_destroy()` and `vipc_server_destroy()` are not cross-thread cancellation APIs. Use finite deadlines, let in-flight work return, join the owning worker, then destroy the object.
-- `vipc_channel_wait_readable()` is a `PeekNamedPipe()` poll. `Sleep()` rounds up to the 15.625 ms system timer tick, so readiness latency is tick-bounded (measured 8.1 ms median / 15.0 ms p95) rather than the 2 ms the poll constant names. A product needing sub-tick readiness should use a different mechanism, not a tighter constant.
+- In v0.1.3, `vipc_channel_wait_readable()` used a `PeekNamedPipe()`/`Sleep()` poll (historical 8.1 ms median / 15.0 ms p95, tick-bounded). **Unreleased v0.1.4** uses native overlapped event-driven readiness with a one-byte private prefetch. It also has experimental bounded per-direction asynchronous I/O staging (maximum 256 KiB each), because a kernel-pending read/write must never retain caller-owned stack/heap memory after `CANCEL_STUCK`. This candidate has not been release-qualified.
 - The ExternalObject adapter is synchronous at the Illustrator call boundary even though its logical sessions own independent native channels.
 - The ExternalObject adapter caps payloads at 256 KiB even though the native wire cap is 16 MiB.
 - Large legacy ExtendScript numeric arrays remain expensive; text/binary-string representations are the preferred bulk paths.

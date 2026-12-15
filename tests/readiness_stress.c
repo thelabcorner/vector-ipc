@@ -21,6 +21,9 @@
 #define BUSY_REJECT_MAX_MS 50u
 #define PEER_CLOSE_BOUND_MS 1000u
 #define PEER_CLOSE_INFLIGHT_MS 150u
+/* peer_request_close executes before the test samples started; the peer
+ * thread can begin its close delay a scheduler tick before the stopwatch. */
+#define PEER_CLOSE_START_RACE_TOLERANCE_MS 50u
 #define ABRUPT_EXIT_CODE 7u
 #define ABRUPT_PEER_LIFETIME_MS 250u
 #define CONNECT_TIMEOUT_MS 5000u
@@ -149,6 +152,9 @@ typedef struct peer_context {
     uint32_t frames_per_command;
     uint32_t close_delay_ms;
     uint32_t sent_frames;
+    /* Test-only deterministic peer latency, atomically set before a send
+     * event to exercise cancellation/delivery races on the same channel. */
+    volatile LONG send_delay_ms;
     int failed;
 } peer_context;
 
@@ -193,6 +199,11 @@ static DWORD WINAPI peer_thread_main(LPVOID opaque) {
         if (wait_result != WAIT_OBJECT_0) return 0u;
 
         (void)ResetEvent(context->sent_event);
+        {
+            LONG delay_ms = InterlockedCompareExchange(
+                &context->send_delay_ms, 0, 0);
+            if (delay_ms > 0) Sleep((DWORD)delay_ms);
+        }
         for (frame = 0u; frame < context->frames_per_command; ++frame) {
             uint64_t correlation = (uint64_t)context->sent_frames + 1u;
             build_frame(
@@ -397,6 +408,14 @@ static void test_repeated_idle_timeouts(uint32_t rounds, uint32_t idle_ms) {
         report_status("post-idle wait_readable", status, &error);
     }
     CHECK(status == VIPC_OK, "readiness observed after repeated idle timeouts");
+    /* An overlapped readiness prefetch must be logically non-destructive.
+     * Repeat readiness without touching receive, including a zero timeout:
+     * all queries must still see the identical unconsumed frame. */
+    for (i = 0u; i < 3u; ++i) {
+        status = vipc_channel_wait_readable(client, 0u, &error);
+        CHECK(status == VIPC_OK,
+            "repeated zero-timeout wait_readable preserves prefetched frame");
+    }
 
     status = vipc_channel_receive(
         client,
@@ -410,6 +429,13 @@ static void test_repeated_idle_timeouts(uint32_t rounds, uint32_t idle_ms) {
     CHECK(status == VIPC_OK, "receive succeeds after repeated idle timeouts");
     CHECK(verify_frame(&message, payload, payload_size, OP_REPEATED_IDLE, 1u),
         "frame received after repeated idle timeouts is intact and in order");
+    /* Prefetch must be consumed exactly once. Re-reading readiness on an
+     * empty pipe cannot falsely return cached data from the last frame. */
+    status = vipc_channel_wait_readable(client, 0u, &error);
+    CHECK(status == VIPC_ERR_TIMEOUT,
+        "prefetch drained exactly once and empty zero-timeout wait times out");
+    CHECK(vipc_channel_is_open(client) == 1,
+        "empty zero-timeout readiness leaves native channel synchronized");
 
     build_frame(&message, OP_REPLY, UINT64_C(0xF00D),
                 (uint32_t)sizeof(reply));
@@ -460,6 +486,105 @@ static int spawn_abrupt_peer(const char *endpoint, uint32_t lifetime_ms,
         out_process) != FALSE;
 }
 
+
+/*
+ * Adversarial timeout-versus-delivery race on the same persistent channel.
+ * A short kernel-backed wait can time out while the peer is writing; the
+ * next wait/receive MUST recover the exact first byte once, never poison or
+ * duplicate a frame, and preserve subsequent correlation order.
+ */
+static void test_wait_timeout_vs_delivery_race(void) {
+    char endpoint[96];
+    peer_context peer;
+    vipc_channel *client = NULL;
+    vipc_error error;
+    vipc_status status;
+    vipc_message message;
+    uint8_t payload[FRAME_PAYLOAD_BYTES];
+    uint32_t payload_size = 0u;
+    uint32_t i;
+    uint32_t immediate = 0u;
+    uint32_t timed_out = 0u;
+    uint32_t pre_send_timeouts = 0u;
+
+    make_endpoint(endpoint, sizeof(endpoint), "race", 4u);
+    if (!peer_start(&peer, endpoint, OP_REPEATED_IDLE, 1u, 0u)) {
+        peer_finish(&peer);
+        return;
+    }
+    if (!peer_connect(&peer, endpoint, &client)) {
+        peer_finish(&peer);
+        return;
+    }
+    for (i = 0u; i < 192u; ++i) {
+        /* Every third round forces a short pending overlapped read to time
+         * out BEFORE this peer is instructed to send. A later successful
+         * receive on the same native channel proves cancellation did not
+         * poison it or consume any bytes. Other rounds race a live send. */
+        if ((i % 3u) == 0u) {
+            status = vipc_channel_wait_readable(client, 1u, &error);
+            CHECK(status == VIPC_ERR_TIMEOUT,
+                "pre-send native readiness wait times out without peer data");
+            CHECK(vipc_channel_is_open(client) == 1,
+                "pre-send cancellation leaves channel open");
+            ++pre_send_timeouts;
+        }
+        /* Every fifth send is deferred beyond the one-ms readiness
+         * timeout. If an overlapped read completes concurrently with a
+         * CancelIoEx, the prefetch slot must survive the timeout and be
+         * delivered exactly once during the next receive. */
+        (void)InterlockedExchange(
+            &peer.send_delay_ms, (i % 5u) == 2u ? 25 : 0);
+        peer_request_send(&peer);
+        if ((i % 3u) == 1u) Sleep(1u);
+        status = vipc_channel_wait_readable(client, 1u, &error);
+        if (status == VIPC_ERR_TIMEOUT) {
+            ++timed_out;
+            CHECK(error.phase == VIPC_PHASE_WAIT_READABLE,
+                "timeout/delivery race reports wait-readable phase");
+            CHECK(vipc_channel_is_open(client) == 1,
+                "timeout/delivery race does not poison channel");
+            status = vipc_channel_wait_readable(client, OP_TIMEOUT_MS, &error);
+        } else if (status == VIPC_OK) {
+            ++immediate;
+        }
+        if (status != VIPC_OK) {
+            report_status("timeout-delivery race wait", status, &error);
+            CHECK(0, "timeout/delivery race eventually observes frame");
+            break;
+        }
+        status = vipc_channel_wait_readable(client, 0u, &error);
+        CHECK(status == VIPC_OK,
+            "zero-timeout repeated wait observes prefetched readiness");
+        status = vipc_channel_receive(
+            client, &message, payload, (uint32_t)sizeof(payload),
+            &payload_size, OP_TIMEOUT_MS, &error);
+        if (status != VIPC_OK) {
+            report_status("timeout-delivery race receive", status, &error);
+            CHECK(0, "timeout/delivery race drains one complete frame");
+            break;
+        }
+        CHECK(verify_frame(
+                &message, payload, payload_size, OP_REPEATED_IDLE,
+                (uint64_t)i + 1u),
+            "timeout/delivery race preserves exact frame and correlation order");
+        CHECK(WaitForSingleObject(peer.sent_event, OP_TIMEOUT_MS) == WAIT_OBJECT_0,
+            "peer send command completed before next race round");
+    }
+    CHECK(i == 192u, "timeout/delivery race executed all frames");
+    CHECK(pre_send_timeouts == 64u,
+        "forced short timeout cases occurred on the same persistent channel");
+    CHECK(vipc_channel_is_open(client) == 1,
+        "timeout/delivery race leaves a synchronized persistent channel");
+    printf(
+        "  timeout/delivery: %lu exact frames, pre-send timeouts=%lu,"
+        " pending-send timeouts=%lu immediate=%lu\n",
+        (unsigned long)i, (unsigned long)pre_send_timeouts,
+        (unsigned long)timed_out, (unsigned long)immediate);
+    if (client) vipc_channel_destroy(client);
+    peer_finish(&peer);
+}
+
 /*
  * Evidence 2: a peer that goes away must be reported by wait_readable with the
  * exact status/phase instead of blocking until the deadline.
@@ -502,8 +627,9 @@ static void test_peer_close_detection(void) {
             || error.platform_code == (uint32_t)ERROR_PIPE_NOT_CONNECTED
             || error.platform_code == (uint32_t)ERROR_NO_DATA,
         "peer close platform code is a pipe teardown code");
-    CHECK(elapsed >= (ULONGLONG)PEER_CLOSE_INFLIGHT_MS,
-        "the peer closes while the readiness wait is already in flight");
+    CHECK(elapsed + (ULONGLONG)PEER_CLOSE_START_RACE_TOLERANCE_MS
+            >= (ULONGLONG)PEER_CLOSE_INFLIGHT_MS,
+        "the peer closes after the bounded in-flight detection window");
     CHECK(elapsed < (ULONGLONG)PEER_CLOSE_INFLIGHT_MS
             + (ULONGLONG)PEER_CLOSE_BOUND_MS,
         "peer close is detected without waiting for the deadline");
@@ -964,6 +1090,7 @@ int main(int argc, char **argv) {
 
     printf("VectorIPC readiness stress\n");
     test_repeated_idle_timeouts(idle_rounds, idle_ms);
+    test_wait_timeout_vs_delivery_race();
     test_peer_close_detection();
     test_reader_slot_busy();
     test_long_idle_survival(long_rounds, long_idle_ms);

@@ -14,6 +14,43 @@ version, and ExtendScript wrapper version.
 
 - Added a source-preview Rust SDK (`vectoripc` and `vectoripc-sys`) pinned to the native v0.1.3 implementation. Includes typed errors, owned channel/listener handles, finite deadlines, reusable receive buffers, split reader/writer ownership, ABI tests, and Windows integration tests.
 - Native source bytes are preserved across Git checkouts and verified against an explicit SHA-256 manifest during Cargo builds. This does not change the existing native release, ABI or wire protocol.
+## [0.1.4] - Unreleased candidate
+
+- Windows readiness now uses the existing overlapped read event and a private
+  one-byte prefetch slot rather than scheduler-tick polling. Zero-timeout
+  readiness remains nonblocking; no bytes are lost or duplicated.
+- Readiness, framed I/O and listener accept preserve definitive cancellation
+  and completion errors instead of reporting misleading recoverable timeouts.
+  Framed deadline expiry still closes the channel; no ambiguous replay.
+- Finite deadlines may include bounded cancellation settlement plus OS
+  scheduling. See decision D24 and the public header for the updated contract.
+- The Windows channel now serializes pipe-handle use and close under shared/exclusive
+  short-lived leases, preventing check-to-use races against concurrent poison.
+- Framed overlapped I/O now stages caller input/output in persistent per-channel
+  buffers and retains both buffers and completion slots through catastrophic
+  cancellation, preventing the kernel from referencing returned stack frames or
+  Rust-borrowed payloads. Send/receive/readiness claim their direction busy slot
+  before checking channel revocation, preserving unresolved I/O quarantine.
+  The safety copies are intentional and require fresh release-performance proof.
+- To avoid retaining full 16 MiB payloads per channel, native overlapped staging
+  now uses a maximum 256 KiB chunk in each direction (512 KiB total per channel),
+  with geometric growth and persistent reuse. Write-stage allocation is
+  preflighted before any header bytes are written; a preflight OOM leaves the
+  channel open with no partial frame, allowing the caller to retry safely.
+  Fault tests inject an allocation failure and verify exact replay, and a
+  concurrent 1 MiB+37-byte transfer validates chunk ordering and boundaries.
+- Wave 16/17 completion hardening: reject impossible over-reported Win32
+  ReadFile/WriteFile completion lengths before copying, advancing framed
+  offsets or treating a one-byte readiness prefetch as a reusable timeout;
+  preserve the original operation phase and report IO/INVALID_DATA. The
+  timeout-cancellation settle path is covered by native fault injection.
+- Receive-header staging is now preallocated before any bytes are consumed:
+  an initial allocation OOM leaves the channel open and its pending prefetch
+  byte intact for a retry. A later payload-stage allocation OOM after the
+  header was consumed still terminates the channel.
+- C ABI 1, VIPC/1.0, exported symbols, layouts, endpoint trust model and
+  CMake same-minor compatibility are unchanged. This is an unreleased
+  candidate, not a published version or Task vendor authorization.
 
 ## [0.1.3] - 2026-09-29
 

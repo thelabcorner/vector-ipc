@@ -870,7 +870,7 @@ int main(int argc, char **argv) {
     if (argc >= 4 && !parse_u32(argv[3], &wake_spread_ms)) return 2;
     if (argc >= 5 && !parse_u32(argv[4], &wake_samples)) return 2;
     if (argc >= 6 && !parse_double(argv[5], &cpu_budget_percent)) return 2;
-    if (argc > 5
+    if (argc > 6
         || idle_interval_ms == 0u || idle_interval_ms > MAX_INTERVAL_MS
         || idle_samples == 0u || idle_samples > MAX_SAMPLES
         || wake_spread_ms == 0u || wake_spread_ms > MAX_INTERVAL_MS
