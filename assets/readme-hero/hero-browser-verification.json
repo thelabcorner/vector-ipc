@@ -1,7 +1,7 @@
 {
   "repo": "vector-ipc",
-  "svgSha256": "62289543d799611c80e21abdfdc4900f881775461884ee260a8432882b7068ad",
-  "stillSha256": "9e0918446269472b6c5f34c180abf1896c959f46c7c473d10a2e42efa625b0f8",
+  "svgSha256": "f8571a56018a07f4b8dbe74c0013d5841bad4baa4745568d23652e031c007d9c",
+  "stillSha256": "235b600324056a60a8e18065e86225fdd548845b857172f5a66c5b9197b619ca",
   "browser": "Chromium 159.0.8154.59",
   "viewport": [
     600,
@@ -18,14 +18,20 @@
       },
       {
         "x": 49,
-        "w": 163.72067260742188,
+        "w": 163.380859375,
         "y": 231,
         "h": 22
       }
     ],
     "sampledFrames": 4,
-    "distinctFrames": 2,
-    "pixelIdenticalLoopSeam": true,
+    "distinctFrames": 4,
+    "pixelIdenticalLoopSeam": false,
+    "nativeStateSeam": true,
+    "loopSeamRasterDelta": {
+      "identical": false,
+      "changedPixels": 19,
+      "maxChannelDelta": 1
+    },
     "reducedMotion": true,
     "standaloneImagePlayback": true,
     "reducedMotionPictureSource": true,

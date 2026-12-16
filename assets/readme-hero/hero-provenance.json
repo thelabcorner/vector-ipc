@@ -2,7 +2,7 @@
   "repo": "vector-ipc",
   "title": "VectorIPC",
   "subtitle": "Bounded local IPC.",
-  "description": "Two independently moving, framed byte streams pass through a cutaway double conduit between native process endpoints.",
+  "description": "A helper and an Adobe-like host exchange independently framed opaque payloads over two directional lanes. A queued frame changes the host preview only after arrival; a second frame moves concurrently in the opposite direction.",
   "versions": {
     "sieve": "15ce4ab6d9b5021e63f156a1c1683f36158a179f",
     "phasor": "00c45d604b15c9178000f2b9d264e4b5a2deba2d"
@@ -13,79 +13,225 @@
     1200,
     400
   ],
-  "duration": 8000,
+  "duration": 10000,
   "fps": 16,
-  "svgSha256": "62289543d799611c80e21abdfdc4900f881775461884ee260a8432882b7068ad",
-  "stillSha256": "9e0918446269472b6c5f34c180abf1896c959f46c7c473d10a2e42efa625b0f8",
+  "svgSha256": "f8571a56018a07f4b8dbe74c0013d5841bad4baa4745568d23652e031c007d9c",
+  "stillSha256": "235b600324056a60a8e18065e86225fdd548845b857172f5a66c5b9197b619ca",
   "sieveReport": {
-    "strategy": "hybrid",
+    "strategy": "cohorts",
     "objective": "playback",
-    "width": 216,
-    "height": 156,
-    "columns": 216,
-    "rows": 156,
-    "cells": 33696,
-    "intervals": 128,
-    "sampleCount": 4346784,
-    "durationMs": 8000,
+    "width": 320,
+    "height": 224,
+    "columns": 320,
+    "rows": 224,
+    "cells": 71680,
+    "intervals": 160,
+    "sampleCount": 11540480,
+    "durationMs": 10000,
     "fps": 16,
-    "bytes": 2583316,
-    "staticCells": 30554,
-    "dynamicCells": 3142,
-    "changedCells": 86736,
+    "bytes": 310858,
+    "staticCells": 69985,
+    "dynamicCells": 1695,
+    "changedCells": 3576,
     "loopSeamCells": 0,
-    "cohorts": 1131,
-    "tracks": 247,
-    "paths": 248,
-    "geometryCopies": 89366,
-    "selectionScore": 3595028,
+    "cohorts": 65,
+    "tracks": 65,
+    "paths": 66,
+    "geometryCopies": 1695,
+    "selectionScore": 577098,
     "candidateBytes": {
-      "cohorts": 1100643,
-      "intervals": 1718687,
-      "dyadic": 2596401,
-      "hybrid": 2583316
+      "frames": 1771162,
+      "cohorts": 310858,
+      "intervals": 330609,
+      "dyadic": 560135,
+      "hybrid": 385430
     },
     "candidateMetrics": {
+      "frames": {
+        "bytes": 1771162,
+        "tracks": 1,
+        "paths": 2,
+        "geometryCopies": 54851,
+        "score": 7088744,
+        "peakVisibleTracks": 1
+      },
       "cohorts": {
-        "bytes": 1100643,
-        "tracks": 1131,
-        "paths": 1132,
-        "geometryCopies": 3142,
-        "score": 5733219
+        "bytes": 310858,
+        "tracks": 65,
+        "paths": 66,
+        "geometryCopies": 1695,
+        "score": 577098
       },
       "intervals": {
-        "bytes": 1718687,
-        "tracks": 1753,
-        "paths": 1754,
-        "geometryCopies": 44662,
-        "score": 8898975,
-        "peakVisibleTracks": 121
+        "bytes": 330609,
+        "tracks": 108,
+        "paths": 109,
+        "geometryCopies": 2182,
+        "score": 772977,
+        "peakVisibleTracks": 46
       },
       "dyadic": {
-        "bytes": 2596401,
-        "tracks": 244,
-        "paths": 245,
-        "geometryCopies": 89876,
-        "score": 3595825,
-        "peakVisibleTracks": 5
+        "bytes": 560135,
+        "tracks": 90,
+        "paths": 91,
+        "geometryCopies": 10637,
+        "score": 928775,
+        "peakVisibleTracks": 6
       },
       "hybrid": {
-        "bytes": 2583316,
-        "tracks": 247,
-        "paths": 248,
-        "geometryCopies": 89366,
-        "score": 3595028,
-        "peakVisibleTracks": 6
+        "bytes": 385430,
+        "tracks": 110,
+        "paths": 111,
+        "geometryCopies": 4168,
+        "score": 835990,
+        "peakVisibleTracks": 27
       }
     },
-    "skippedCandidates": [
-      "frames"
-    ],
-    "skipReasons": {
-      "frames": "byte lower bound"
-    },
+    "skippedCandidates": [],
+    "skipReasons": {},
     "frameError": "zero at sampled grid states",
     "continuousError": "not certified"
   },
-  "phasorReport": null
+  "phasorReport": {
+    "status": "exact",
+    "guarantee": "structural-under-preconditions-not-browser-certified",
+    "effects": [
+      {
+        "target": "story-motion-1",
+        "property": "x",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "story-motion-1",
+        "property": "y",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "story-motion-1",
+        "property": "opacity",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "story-motion-2",
+        "property": "x",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "story-motion-2",
+        "property": "y",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "story-motion-2",
+        "property": "opacity",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "story-motion-3",
+        "property": "x",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "story-motion-3",
+        "property": "y",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "story-motion-3",
+        "property": "opacity",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "story-motion-4",
+        "property": "x",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "story-motion-4",
+        "property": "y",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "story-motion-4",
+        "property": "opacity",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "story-motion-5",
+        "property": "width",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "story-motion-6",
+        "property": "opacity",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      }
+    ],
+    "bytes": 4714
+  },
+  "design": {
+    "revision": 4,
+    "language": "NCM Illustrator-inspired semantic workflow",
+    "conceptualNotProtocolTrace": true,
+    "semanticDescription": "A helper and an Adobe-like host exchange independently framed opaque payloads over two directional lanes. A queued frame changes the host preview only after arrival; a second frame moves concurrently in the opposite direction.",
+    "artboard": [
+      320,
+      224
+    ],
+    "visibleText": "title and subtitle only",
+    "timeline": {
+      "in": [
+        0.04,
+        0.34
+      ],
+      "out": [
+        0.13,
+        0.48
+      ],
+      "event": [
+        0.04,
+        0.48
+      ],
+      "result": [
+        0.5,
+        0.82
+      ],
+      "duplex": true
+    },
+    "proof": {
+      "lanes": 2,
+      "frame": "opaque header/payload marks, not a wire-format trace",
+      "boundedSlots": 4
+    },
+    "stillPhase": 0.5375,
+    "cellPitch": 1
+  }
 }

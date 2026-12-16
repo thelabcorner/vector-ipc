@@ -2,7 +2,7 @@
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme-hero/hero-still.svg">
-  <img src="assets/readme-hero/hero.svg" alt="VectorIPC. Bounded local IPC. Two independently moving, framed byte streams pass through a cutaway double conduit between native process endpoints." width="100%">
+  <img src="assets/readme-hero/hero.svg" alt="VectorIPC. Bounded local IPC. A helper and an Adobe-like host exchange independently framed opaque payloads over two directional lanes. A queued frame changes the host preview only after arrival; a second frame moves concurrently in the opposite direction." width="100%">
 </picture>
 
 Bounded local IPC for native applications and scripting hosts
