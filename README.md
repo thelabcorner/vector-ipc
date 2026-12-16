@@ -553,3 +553,7 @@ VectorIPC's Adobe-host integration builds on the public ExtendScript/ExternalObj
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+### ES ecosystem integration checks
+
+Optional codec release tests use sibling ESON, ESB64 and ESCHARS distributions (or VIPC_ESON, VIPC_ESB64, VIPC_ESCHARS paths). The live test expects a built native adapter/server, an ESTC COMTool-compatible sibling, and the verified ESsemble fallout-full bundle. Verified on Illustrator 31.0.1 with ESB64 1.4.0, ESON 1.4.1, ESCHARS 1.2.1 and ESPACK 0.5.1. No native transport changes were required.

@@ -36,6 +36,8 @@
     "test:live:sessions": "python tools/live_sessions_probe.py",
     "verify:live": "npm run test:live:info && npm run test:live:raw && npm run test:live && npm run test:live:sessions && npm run test:live:ecosystem",
     "release:manifest": "node tools/release_manifest.mjs",
-    "clean": "node tools/build.mjs clean"
+    "clean": "node tools/build.mjs clean",
+    "test:codec-releases": "node tools/codec_release_unit.mjs",
+    "test:live:codec-releases": "node tools/codec_release_live.mjs"
   }
 }
