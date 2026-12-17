@@ -8,6 +8,8 @@ version, and ExtendScript wrapper version.
 
 ## [Unreleased]
 
+- Added a commit-pinned, private Windows x64 npm distribution preview with fresh native builds, SHA-256 manifests, compiler-free consumer installation, and installed-package runtime/type qualification. No registry release is implied.
+
 - Added a JavaScript/TypeScript source-preview SDK: Node-API v8 asynchronous addon for Node.js, Electron and Bun, plus explicit synchronous Bun FFI bindings to the shared C ABI. Includes bounded operation admission, native buffer ownership, runtime tests and cross-process interoperability.
 
 - Added an opt-in shared C ABI v1 library and source-preview Python and .NET SDKs. Both use the existing native transport and are qualified by cross-process interoperability tests; the static native build and existing release assets are unchanged.

@@ -1,0 +1,10 @@
+import {Library,packagedLibraryPath} from '@thelabcorner/vectoripc/bun';
+import assert from 'node:assert/strict';
+using lib=new Library(packagedLibraryPath());
+using client=lib.connect(process.argv[2]);
+client.send({kind:1,operation:256,correlationId:0xffffffffffffffffn},new Uint8Array([1,0,255,42]));
+const buf=new Uint8Array(64);
+const {message,count}=client.receiveInto(buf);
+assert.equal(message.kind,2);
+assert.equal(message.correlationId,0xffffffffffffffffn);
+assert.deepEqual([...buf.slice(0,count)],[1,0,255,42]);

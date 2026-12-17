@@ -1,0 +1,78 @@
+name: SDK distribution
+
+on:
+  push:
+    branches: [main]
+    paths: ['js/**', 'cmake/**', 'CMakeLists.txt', 'src/**', 'include/**', 'docs/AGENT_INTEGRATION.md', '.github/workflows/sdk-distribution.yml']
+  pull_request:
+    paths: ['js/**', 'cmake/**', 'CMakeLists.txt', 'src/**', 'include/**', 'docs/AGENT_INTEGRATION.md', '.github/workflows/sdk-distribution.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: js/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+      - name: Install verifier toolchain
+        working-directory: js
+        run: npm ci --ignore-scripts
+      - name: Build exact-source SDK package
+        working-directory: js
+        run: npm run pack:sdk
+      - name: Verify external consumer installation
+        shell: pwsh
+        working-directory: js
+        run: |
+          $packages = @(Get-ChildItem ../build/sdk-distribution/*.tgz)
+          if ($packages.Count -ne 1) { throw "Expected exactly one SDK tarball" }
+          npm run test:package -- $packages[0].FullName --electron
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vectoripc-sdk-windows-x64
+          path: build/sdk-distribution/*
+          if-no-files-found: error
+
+  installed-runtime:
+    needs: windows-x64
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['20', '22']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: js/package-lock.json
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
+      - uses: actions/download-artifact@v4
+        with:
+          name: vectoripc-sdk-windows-x64
+          path: build/sdk-distribution
+      - name: Install verifier toolchain
+        working-directory: js
+        run: npm ci --ignore-scripts
+      - name: Verify identical prebuild in another Node version
+        shell: pwsh
+        working-directory: js
+        run: |
+          $packages = @(Get-ChildItem ../build/sdk-distribution/*.tgz)
+          if ($packages.Count -ne 1) { throw "Expected exactly one SDK tarball" }
+          npm run test:package -- $packages[0].FullName

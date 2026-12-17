@@ -1,6 +1,7 @@
 import type { Message, Metadata } from './index.d.ts';
 export const MAX_PAYLOAD: number;
 export const MAX_TIMEOUT_MS: number;
+export function packagedLibraryPath(): string;
 export class TransportError extends Error { readonly status: number; readonly phase: number; readonly platformCode: number; readonly required: number }
 export class Library {
   constructor(path: string);

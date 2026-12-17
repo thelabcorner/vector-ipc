@@ -6,6 +6,43 @@ native VectorIPC 0.1.3 (C ABI 1 / VIPC/1.0), not an npm registry release.
 For agent-driven product integration, read the
 [agent integration manual](../docs/AGENT_INTEGRATION.md) first.
 
+## Installable distribution preview (Windows x64)
+
+Build a private, commit-pinned tarball from a clean committed checkout:
+
+```sh
+cd js
+npm ci --ignore-scripts
+npm run pack:sdk
+```
+
+The packer rebuilds the addon and shared DLL from an exact Git archive, not
+existing binaries. It produces a compiler-free npm tarball and a SHA-256
+sidecar under the repository's `build/sdk-distribution/` directory. It does
+not publish to npm. The package contains a per-file integrity manifest and
+its exact source commit. Binary reproducibility across compiler versions is
+not claimed. Windows x64 is the only distributed architecture for now.
+The host may still require the Microsoft Visual C++ runtime redistributable.
+
+Install the generated tarball in an independent consumer:
+
+```sh
+npm install --ignore-scripts /path/to/thelabcorner-vectoripc-<version>.tgz
+```
+
+```ts
+import { listen, connect } from "@thelabcorner/vectoripc";
+// Bun direct FFI only:
+// import { Library, packagedLibraryPath } from "@thelabcorner/vectoripc/bun";
+// using lib = new Library(packagedLibraryPath());
+```
+
+The distribution loader resolves only its own platform/architecture prebuild.
+Use `npm run test:package -- <tarball> --electron` to verify a clean external
+installation, integrity, ESM/CommonJS, Bun, Electron and TypeScript contracts.
+The Electron app must unpack the native binaries from ASAR; do not load
+native code in an untrusted renderer.
+
 ## Node.js, Electron, and Bun (asynchronous Node-API)
 
 From the repository root:

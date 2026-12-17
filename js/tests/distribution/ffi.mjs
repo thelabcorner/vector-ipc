@@ -1,0 +1,13 @@
+import assert from 'node:assert/strict';
+import {Library,packagedLibraryPath} from '@thelabcorner/vectoripc/bun';
+using lib=new Library(packagedLibraryPath());
+const endpoint='dist-ffi-'+process.pid;
+using server=lib.listen(endpoint);
+using client=lib.connect(endpoint);
+using peer=server.accept();
+client.send({kind:1,operation:256,correlationId:0xffffffffffffffffn},new Uint8Array([1,0,255]));
+const buf=new Uint8Array(8);
+const {message,count}=peer.receiveInto(buf);
+assert.equal(message.correlationId,0xffffffffffffffffn);
+assert.deepEqual([...buf.slice(0,count)],[1,0,255]);
+console.log('PASS installed Bun FFI DLL');
